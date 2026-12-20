@@ -92,7 +92,7 @@ Open [http://localhost:3000](http://localhost:3000) and sign in with Google.
 
 ## MCP Server
 
-The app exposes an MCP (Model Context Protocol) server at `/api/mcp` with tools to list workspaces and properties, create/update/get blocks, search the journal, and update workspace scratchpads.
+The app exposes an MCP (Model Context Protocol) server at `/api/mcp` with tools to list workspaces and properties, create/update/get blocks, search the journal, list the blocks that changed since a point in time, and update workspace scratchpads.
 
 Two ways to connect a client:
 

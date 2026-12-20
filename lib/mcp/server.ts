@@ -2,6 +2,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { z } from 'zod'
 import { getServiceClient } from './auth'
 import { err, ok, type ToolDeps } from './tool-result'
+import { afterCursorFilter, decodeCursor, takePage } from './block-cursor'
 import { registerVaultTools } from './vault-tools'
 import { createBlockFromMcp, updateBlockFromMcp } from '@/lib/blocks/save'
 import { toStorageHtml, htmlToPlainText as htmlToText } from '@/lib/blocks/content-html'
@@ -39,6 +40,26 @@ function projectBlock(block: {
   }
 }
 
+// The embedded select that loads a block's tags, and the projection of its
+// result. get_block and list_blocks share both, so a tag has one shape.
+const TAGS_SELECT = 'entry_properties(property_value_id, property_values(id, label, properties(name)))'
+
+// Supabase types nested relationships as arrays even for to-one joins, so
+// normalise: take the first element of each nested array.
+function projectTags(entryProperties: unknown) {
+  type EntryProp = { property_values: unknown }
+  return ((entryProperties ?? []) as EntryProp[]).map(ep => {
+    const pv = Array.isArray(ep.property_values) ? ep.property_values[0] : ep.property_values
+    const pvObj = pv as { id?: string; label?: string; properties?: unknown } | null
+    const propRef = pvObj && (Array.isArray(pvObj.properties) ? pvObj.properties[0] : pvObj.properties)
+    return {
+      property: (propRef as { name?: string } | null)?.name,
+      value: pvObj?.label,
+      value_id: pvObj?.id,
+    }
+  })
+}
+
 // Shared across every tool that accepts a block body, so clients get one
 // consistent account of the format even if they surface tool descriptions but
 // not the server instructions below. See lib/blocks/content-html.ts.
@@ -57,6 +78,8 @@ const CONTENT_FORMAT =
 const INSTRUCTIONS = [
   'PDA is a personal journal. Entries ("blocks") are cards that live in a workspace.',
   'Call list_workspaces first and ask which workspace to use before creating anything.',
+  'To find entries about a subject, use search_blocks. To read the journal in bulk or',
+  'to see what changed since a point in time, page through list_blocks.',
   '',
   // Kept near the top on purpose: some clients truncate long instructions, and
   // the formatting reference below is the part that can be cut safely.
@@ -110,9 +133,9 @@ const INSTRUCTIONS = [
   '',
   '# Reading back',
   '',
-  'get_block and search_blocks return each body as `text` in exactly this Markdown,',
-  'so you can read a card, edit the text, and write it back with update_block',
-  'without formatting decaying.',
+  'get_block, search_blocks, and list_blocks return each body as `text` in exactly',
+  'this Markdown, so you can read a card, edit the text, and write it back with',
+  'update_block without formatting decaying.',
 ].join('\n')
 
 function registerListWorkspaces(server: McpServer, deps: ToolDeps) {
@@ -340,27 +363,13 @@ function registerGetBlock(server: McpServer, deps: ToolDeps) {
   }, async ({ id }) => {
     const { data: block, error } = await deps.svc
       .from('journal_blocks')
-      .select('id, content, entry_type, status, workspace_id, created_at, task_status, due_date, owner_id, entry_properties(property_value_id, property_values(id, label, properties(name)))')
+      .select(`id, content, entry_type, status, workspace_id, created_at, task_status, due_date, owner_id, ${TAGS_SELECT}`)
       .eq('id', id)
       .eq('user_id', deps.userId)
       .is('deleted_at', null)
       .maybeSingle()
     if (error) return err(error.message)
     if (!block) return err('block_not_found')
-
-    // Supabase types nested relationships as arrays even for to-one joins, so
-    // normalise: take the first element of each nested array.
-    type EntryProp = { property_values: unknown }
-    const properties = ((block.entry_properties ?? []) as EntryProp[]).map(ep => {
-      const pv = Array.isArray(ep.property_values) ? ep.property_values[0] : ep.property_values
-      const pvObj = pv as { id?: string; label?: string; properties?: unknown } | null
-      const propRef = pvObj && (Array.isArray(pvObj.properties) ? pvObj.properties[0] : pvObj.properties)
-      return {
-        property: (propRef as { name?: string } | null)?.name,
-        value: pvObj?.label,
-        value_id: pvObj?.id,
-      }
-    })
 
     return ok({
       block: {
@@ -373,9 +382,65 @@ function registerGetBlock(server: McpServer, deps: ToolDeps) {
         owner_id: block.owner_id,
         created_at: block.created_at,
         text: htmlToText(block.content),
-        properties,
+        properties: projectTags(block.entry_properties),
       },
     })
+  })
+}
+
+const LIST_BLOCKS_DEFAULT_LIMIT = 100
+const LIST_BLOCKS_MAX_LIMIT = 200
+
+function registerListBlocks(server: McpServer, deps: ToolDeps) {
+  server.registerTool('list_blocks', {
+    description:
+      'List the user\'s journal entries in the order they last changed, oldest change first, with their tags. Use this to read the journal in bulk or to find what changed since a point in time; use search_blocks to find entries about a subject. Archived and complete entries are included, so a status change is visible. Deleted entries and the workspace scratchpad cards are left out. Results are paged: when next_cursor is not null, call again with it as cursor (and the same other arguments) to get the next page. To pick up later changes, pass the updated_at of the last entry you received as updated_since; that entry is returned again, because the comparison includes the instant itself. An entry\'s updated_at moves on any change to the entry itself, but adding or removing a tag alone does not move it.',
+    inputSchema: {
+      updated_since: z.string().datetime({ offset: true }).optional().describe('Only entries last changed at or after this ISO 8601 timestamp with timezone, e.g. "2026-05-15T17:00:00Z". Pass an updated_at value back exactly as it was returned.'),
+      workspace_id: z.string().uuid().optional().describe('Optional workspace filter, from list_workspaces.'),
+      limit: z.number().int().min(1).max(LIST_BLOCKS_MAX_LIMIT).optional().describe(`Max entries per page, default ${LIST_BLOCKS_DEFAULT_LIMIT}, maximum ${LIST_BLOCKS_MAX_LIMIT}.`),
+      cursor: z.string().min(1).max(200).optional().describe('next_cursor from the previous page. Opaque; do not build or edit it.'),
+    },
+  }, async ({ updated_since, workspace_id, limit, cursor }) => {
+    const lim = limit ?? LIST_BLOCKS_DEFAULT_LIMIT
+
+    let q = deps.svc
+      .from('journal_blocks')
+      .select(`id, content, entry_type, status, workspace_id, created_at, updated_at, task_status, due_date, ${TAGS_SELECT}`)
+      .eq('user_id', deps.userId)
+      .eq('is_scratch', false)
+      .is('deleted_at', null)
+      // The id breaks ties between rows changed in the same instant, which
+      // keeps the order total and the paging stable. See block-cursor.ts.
+      .order('updated_at', { ascending: true })
+      .order('id', { ascending: true })
+      // One row more than the page, to learn whether another page follows.
+      .limit(lim + 1)
+    if (workspace_id) q = q.eq('workspace_id', workspace_id)
+    if (updated_since) q = q.gte('updated_at', updated_since)
+    if (cursor) {
+      const after = decodeCursor(cursor)
+      if (!after) return err('invalid_cursor')
+      q = q.or(afterCursorFilter(after))
+    }
+
+    const { data, error } = await q
+    if (error) return err(error.message)
+
+    const { page, nextCursor } = takePage(data ?? [], lim)
+    const blocks = page.map(b => ({
+      id: b.id,
+      workspace_id: b.workspace_id,
+      entry_type: b.entry_type,
+      status: b.status,
+      task_status: b.task_status,
+      due_date: b.due_date,
+      created_at: b.created_at,
+      updated_at: b.updated_at,
+      text: htmlToText(b.content),
+      properties: projectTags(b.entry_properties),
+    }))
+    return ok({ blocks, next_cursor: nextCursor })
   })
 }
 
@@ -429,6 +494,7 @@ export function buildMcpServer(userId: string): McpServer {
   registerUpdateBlock(server, deps)
   registerSearchBlocks(server, deps)
   registerGetBlock(server, deps)
+  registerListBlocks(server, deps)
   registerUpdateScratchpad(server, deps)
   registerVaultTools(server, deps)
   return server
