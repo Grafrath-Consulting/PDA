@@ -69,6 +69,7 @@ Wrap the app in `page.tsx`:
 - `/api/oauth/token` — OAuth 2.0 token endpoint (authorization_code grant)
 - `/api/user/mcp-tokens` + `/api/user/mcp-tokens/[id]` — Personal access token management
 - `/api/user/mcp-oauth-clients` + `/api/user/mcp-oauth-clients/[id]` — OAuth client management
+- `/api/user/vault-config`: the user's vault connection. GET returns the repository, branch, and token hint; PUT checks the token against GitHub and saves; POST tests the saved connection; DELETE disconnects. No response includes the token.
 - `/.well-known/oauth-authorization-server` — RFC 8414 discovery metadata for OAuth clients
 - `/.well-known/oauth-protected-resource` — RFC 9728 protected-resource metadata (advertised via `WWW-Authenticate` on 401s from `/api/mcp`)
 
@@ -78,7 +79,7 @@ Users store their own Anthropic API key encrypted with AES-256-GCM (`lib/ai-key-
 
 ### MCP Server
 
-`lib/mcp/` (`server.ts`, `auth.ts`, `oauth.ts`, `tokens.ts`) implements an MCP server at `/api/mcp` with seven tools: `list_workspaces`, `list_properties`, `create_block`, `update_block`, `get_block`, `search_blocks`, `update_scratchpad`. Two auth paths:
+`lib/mcp/` (`server.ts`, `auth.ts`, `oauth.ts`, `tokens.ts`) implements an MCP server at `/api/mcp` with seven journal tools: `list_workspaces`, `list_properties`, `create_block`, `update_block`, `get_block`, `search_blocks`, `update_scratchpad`. Four vault tools are registered alongside them (see Vault Tools). Two auth paths:
 
 - **Personal access tokens** — created in Settings → MCP, stored SHA-256 hashed in `mcp_tokens`, validated by `validateBearer()` in `lib/mcp/auth.ts`
 - **OAuth 2.0** — authorization-code + PKCE flow (`/api/oauth/authorize` + `/api/oauth/token`) for clients that don't accept bearer tokens (claude.ai, ChatGPT); user-registered clients live in `mcp_oauth_clients`, short-lived codes in `mcp_oauth_codes`, and successful exchanges mint an `mcp_tokens` row
@@ -92,6 +93,23 @@ Two deliberate departures from CommonMark, both because these notes carry code: 
 Emitted HTML stays inside the TipTap schema — table cells and list items wrap text in `<p>` because TableCell and ListItem take block content, and headings become bold paragraphs because StarterKit runs with `heading: false` and would otherwise drop them. The two functions are inverses: write → read → write is a fixed point, which is what lets a caller read a card, edit it and write it back without formatting decaying. Changing either one means re-checking that property in both directions. `toStorageHtml()` is also idempotent on its own output, which `update_scratchpad` relies on when appending to stored HTML.
 
 The format is documented to callers in two places, both in `lib/mcp/server.ts` and both needing to change together with the parser: `INSTRUCTIONS` (passed as MCP server instructions, which clients surface before any tool call) and `CONTENT_FORMAT` (the per-field description, for clients that show tool schemas but not instructions).
+
+### Vault Tools
+
+A vault is a GitHub repository of Markdown notes (an Obsidian vault, for example) that a user connects in Settings, Vault Connection. It is separate from the journal. `lib/mcp/vault-tools.ts` registers four more MCP tools: `vault_list`, `vault_read`, `vault_write`, and `vault_search`. The logic lives in `lib/vault/`:
+
+- `config.ts` reads and writes the `user_vault_config` row. The GitHub token is encrypted with the same scheme as the Anthropic key.
+- `github.ts` is a small REST client: the full tree in one call, read a file, create or update a file as one commit, and code search.
+- `frontmatter.ts`, `schema.ts`, `scan.ts`, and `titles.ts` are pure functions with no network access: parse a note, validate it against a schema, scan it for credentials and consumer data, and check title uniqueness.
+- `service.ts` combines them into the four operations.
+
+**Isolation**: every vault tool resolves the connection from the validated token's `userId`. No tool accepts a repository, an owner, or a token as an argument, so a caller can only reach its own user's vault. Queries on `user_vault_config` use the service-role client and must be scoped with `.eq('user_id', userId)`.
+
+**The rules come from the vault, not from PDA.** On every write PDA reads `_meta/schema.yaml` and `_meta/scan-rules.yaml` from the user's own repository. A vault with no schema file skips property validation and says so in the result. A vault with no scan rules falls back to `DEFAULT_SCAN_RULES` in `scan.ts`, which is a copy of the reference rules and should be kept in step with them. A rules file that exists but cannot be parsed blocks writes instead of being skipped.
+
+**What a write enforces**: the path rules (notes only, no dot folders, nothing under `_meta`), schema validation, the scan, and vault-wide unique titles without regard to case. Updating an existing note requires its `sha`, so a concurrent edit fails cleanly instead of being overwritten. A scan finding carries the rule and the line and never the matched text.
+
+**Known limits**: titles are checked exactly against the tree, but aliases live inside files, so the check for an existing alias equal to a new title uses GitHub code search and is best effort. Content search has the same limit: it covers only what GitHub has indexed on the default branch. The tool results say so.
 
 ### Semantic Search Pipeline
 
@@ -126,6 +144,7 @@ Without the `GOOGLE_*` vars, Gmail report sending works only until the Supabase-
 - `user_prompt_templates` — per-user AI prompt overrides
 - `mcp_tokens` — SHA-256 hashed MCP personal access tokens (revoked_at, expires_at, client_id)
 - `mcp_oauth_clients` / `mcp_oauth_codes` — user-registered OAuth clients and short-lived PKCE authorization codes
+- `user_vault_config`: one row per user with repo_owner, repo_name, branch, encrypted_token, and token_hint for the vault connection
 - `report_templates` — saved report configurations (name, date range, filters, recipients) for one-click report runs
 - `attachments` / `attachment_events` — block file attachments (storage bucket `attachments`) and their event log
 - `profiles` — per-user preferences (autosave/sync intervals, date/time format, timezone, report recipients)
@@ -142,5 +161,7 @@ All tables use RLS (row-level security) scoped to `auth.uid()` — but RLS does 
 - All HTML rendered via `dangerouslySetInnerHTML` must pass through `sanitizeHtml` from `lib/sanitize.ts` — block content can originate outside TipTap (MCP writes, AI responses) and is not safe to inject raw
 - The `status` column on `journal_blocks` has a check constraint: `active`, `archived`, `complete`, `deleted`
 - Decrypted API keys must never appear in client responses or client components
+- The same holds for a decrypted vault token: it stays in server code, and it must never appear in a response, a tool result, an error message, or a log line
+- A vault scan finding must never include the text it matched
 - Embedding failures must never break the block save flow (fire-and-forget with `.catch(() => {})`)
 - `position: fixed` elements inside `overflow: hidden` containers may need `createPortal` to `document.body` to escape stacking contexts (see emoji picker pattern)
