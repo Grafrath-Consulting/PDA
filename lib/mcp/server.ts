@@ -1,7 +1,8 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { z } from 'zod'
-import { SupabaseClient } from '@supabase/supabase-js'
 import { getServiceClient } from './auth'
+import { err, ok, type ToolDeps } from './tool-result'
+import { registerVaultTools } from './vault-tools'
 import { createBlockFromMcp, updateBlockFromMcp } from '@/lib/blocks/save'
 import { toStorageHtml, htmlToPlainText as htmlToText } from '@/lib/blocks/content-html'
 import { embedQuery } from '@/lib/voyage'
@@ -57,6 +58,15 @@ const INSTRUCTIONS = [
   'PDA is a personal journal. Entries ("blocks") are cards that live in a workspace.',
   'Call list_workspaces first and ask which workspace to use before creating anything.',
   '',
+  // Kept near the top on purpose: some clients truncate long instructions, and
+  // the formatting reference below is the part that can be cut safely.
+  'The user may also have a vault: a separate repository of Markdown notes about their',
+  'people, organizations, projects, and decisions (the vault_* tools). It is not the',
+  'journal. Search it with vault_search before answering questions about the user\'s',
+  'history. Its rules live in its own _meta folder: read _meta/schema.md,',
+  '_meta/taxonomy.md, and _meta/style.md with vault_read before the first vault_write.',
+  'The formatting rules below apply to journal blocks only, not to vault notes.',
+  '',
   '# Formatting block content',
   '',
   'Block bodies are Markdown. Write Markdown directly - do not convert it to HTML,',
@@ -104,25 +114,6 @@ const INSTRUCTIONS = [
   'so you can read a card, edit the text, and write it back with update_block',
   'without formatting decaying.',
 ].join('\n')
-
-function ok(payload: unknown) {
-  return {
-    content: [{ type: 'text' as const, text: JSON.stringify(payload, null, 2) }],
-    structuredContent: payload as Record<string, unknown>,
-  }
-}
-
-function err(message: string) {
-  return {
-    content: [{ type: 'text' as const, text: JSON.stringify({ error: message }) }],
-    isError: true,
-  }
-}
-
-interface ToolDeps {
-  svc: SupabaseClient
-  userId: string
-}
 
 function registerListWorkspaces(server: McpServer, deps: ToolDeps) {
   server.registerTool('list_workspaces', {
@@ -439,5 +430,6 @@ export function buildMcpServer(userId: string): McpServer {
   registerSearchBlocks(server, deps)
   registerGetBlock(server, deps)
   registerUpdateScratchpad(server, deps)
+  registerVaultTools(server, deps)
   return server
 }
