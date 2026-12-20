@@ -100,7 +100,9 @@ export const DEFAULT_SCAN_RULES: ScanRules = {
     {
       id: 'password_assignment',
       description: 'A password, secret, or key written next to its value.',
-      pattern: /\b(password|passwd|pwd|passphrase|secret|api[ _-]?key|access[ _-]?token|auth[ _-]?token)\b["']?\s*[:=]\s*["'`]?([^\s"'`]+)/.source,
+      // The name may be part of a longer one, such as db_password or
+      // aws_secret_access_key, so the pattern does not use word boundaries.
+      pattern: /(?:^|[^A-Za-z0-9])(password|passwd|pwd|passphrase|secret|api[ _-]?key|access[ _-]?token|auth[ _-]?token)[A-Za-z0-9_]*["']?\s*[:=]\s*["'`]?([^\s"'`]+)/.source,
       flags: 'i',
       group: 2,
       check: 'secret_value',
@@ -118,7 +120,9 @@ export const DEFAULT_SCAN_RULES: ScanRules = {
       check: 'luhn',
     },
   ],
-  skip_paths: ['_meta/scan-rules.yaml', '.obsidian/**'],
+  // Nothing is skipped by default: the rules file is scanned too, and so is
+  // .obsidian, because a plugin can store an API key in its settings.
+  skip_paths: [],
   allow: [],
 }
 
@@ -219,14 +223,17 @@ export function isPlausibleSsn(text: string): boolean {
 //   1. Strip any trailing . , ; ) characters.
 //   2. It has eight or more characters.
 //   3. It has at least one letter and at least one digit.
-//   4. It does not start with [ < { $ % ~ * or / or the letters http.
-//   5. It contains no / and no backslash.
+//   4. It does not start with [ < { $ % ~ * or / or the letters http, in
+//      upper or lower case.
+//   5. It contains no backslash and no :// so a file path or a URL is not
+//      mistaken for a secret. A plain / is allowed, because real keys
+//      contain it.
 export function looksLikeSecretValue(raw: string): boolean {
   const value = raw.replace(/[.,;)]+$/, '')
   if (value.length < 8) return false
   if (!/[A-Za-z]/.test(value) || !/\d/.test(value)) return false
   if (/^([[<{$%~*/]|http)/i.test(value)) return false
-  if (value.includes('/') || value.includes('\\')) return false
+  if (value.includes('\\') || value.includes('://')) return false
   return true
 }
 
@@ -246,7 +253,8 @@ export function isScanSkipped(rules: ScanRules, path: string): boolean {
 
 /**
  * Scans one file's content. Returns one finding per rule per line, in line
- * order. The matched text is deliberately not part of a finding.
+ * order. The line is the one where the tested value starts. The matched text
+ * is deliberately not part of a finding.
  */
 export function scanContent(rules: ScanRules, path: string, content: string): ScanFinding[] {
   if (isScanSkipped(rules, path)) return []
@@ -269,7 +277,9 @@ export function scanContent(rules: ScanRules, path: string, content: string): Sc
   const findings: ScanFinding[] = []
   const seen = new Set<string>()
   for (const rule of rules.rules) {
-    const re = new RegExp(rule.pattern, rule.flags?.includes('i') ? 'gi' : 'g')
+    // The d flag records where each capture group starts, which the line
+    // number below needs.
+    const re = new RegExp(rule.pattern, rule.flags?.includes('i') ? 'dgi' : 'dg')
     let match: RegExpExecArray | null
     while ((match = re.exec(content)) !== null) {
       if (match[0].length === 0) {
@@ -284,7 +294,12 @@ export function scanContent(rules: ScanRules, path: string, content: string): Sc
       )
       if (allowed) continue
 
-      const line = lineOf(match.index)
+      // The reported line is where the tested value starts: the capture
+      // group when the rule names one, the whole match otherwise. A pattern
+      // can begin by matching the line break before the line it is about, so
+      // counting from the start of the match could report the previous line.
+      const groupStart = rule.group !== undefined ? match.indices?.[rule.group]?.[0] : undefined
+      const line = lineOf(groupStart ?? match.index)
       const key = `${rule.id}:${line}`
       if (seen.has(key)) continue
       seen.add(key)
