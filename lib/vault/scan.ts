@@ -1,0 +1,287 @@
+import { parse as parseYaml } from 'yaml'
+
+// Scans note content for things that must never be committed to a vault:
+// credentials and consumer data. The rules come from the vault's own
+// `_meta/scan-rules.yaml`; DEFAULT_SCAN_RULES below is the fallback for a
+// vault that has no such file. Pure logic, no network.
+//
+// A finding never carries the matched text. Reports name the rule and the
+// line, so a secret is not echoed back through a tool result or a log.
+
+type ScanCheck = 'luhn' | 'ssn' | 'secret_value'
+
+export interface ScanRule {
+  id: string
+  description: string
+  pattern: string
+  flags?: string
+  group?: number
+  check?: ScanCheck
+}
+
+export interface ScanAllow {
+  rule: string
+  path: string
+  text?: string
+}
+
+export interface ScanRules {
+  rules: ScanRule[]
+  skip_paths: string[]
+  allow: ScanAllow[]
+}
+
+export interface ScanFinding {
+  rule: string
+  description: string
+  line: number
+}
+
+export class VaultScanRulesError extends Error {}
+
+// The bundled default: a copy of the rules in the reference vault's
+// _meta/scan-rules.yaml. Patterns are written as regex literals so they read
+// the same as in the YAML file, without a second layer of string escaping.
+export const DEFAULT_SCAN_RULES: ScanRules = {
+  rules: [
+    {
+      id: 'private_key',
+      description: 'A private key block.',
+      pattern: /-----BEGIN (RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY( BLOCK)?-----/.source,
+    },
+    {
+      id: 'aws_access_key',
+      description: 'An AWS access key ID.',
+      pattern: /\b(AKIA|ASIA)[0-9A-Z]{16}\b/.source,
+    },
+    {
+      id: 'github_token',
+      description: 'A GitHub access token.',
+      pattern: /\b(gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{40,})/.source,
+    },
+    {
+      id: 'anthropic_key',
+      description: 'An Anthropic API key.',
+      pattern: /\bsk-ant-[A-Za-z0-9_-]{20,}/.source,
+    },
+    {
+      id: 'openai_key',
+      description: 'An OpenAI API key.',
+      pattern: /\bsk-(proj-|svcacct-)?[A-Za-z0-9_-]{32,}/.source,
+    },
+    {
+      id: 'slack_token',
+      description: 'A Slack token.',
+      pattern: /\bxox[abprs]-[A-Za-z0-9-]{10,}/.source,
+    },
+    {
+      id: 'stripe_key',
+      description: 'A Stripe secret or restricted key.',
+      pattern: /\b(sk|rk)_(live|test)_[A-Za-z0-9]{16,}/.source,
+    },
+    {
+      id: 'google_api_key',
+      description: 'A Google API key.',
+      pattern: /\bAIza[0-9A-Za-z_-]{35}\b/.source,
+    },
+    {
+      id: 'jwt',
+      description: 'A JSON Web Token, such as a Supabase service key.',
+      pattern: /\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/.source,
+    },
+    {
+      id: 'url_with_password',
+      description: 'A URL or connection string with an embedded password.',
+      // A plain string here: a regex literal would escape the slashes, and
+      // the pattern should stay byte-identical to the YAML file's.
+      pattern: '\\b[a-z][a-z0-9+.-]*://[^\\s:/@]+:([^\\s:/@]+)@[^\\s/]+',
+      flags: 'i',
+    },
+    {
+      id: 'password_assignment',
+      description: 'A password, secret, or key written next to its value.',
+      pattern: /\b(password|passwd|pwd|passphrase|secret|api[ _-]?key|access[ _-]?token|auth[ _-]?token)\b["']?\s*[:=]\s*["'`]?([^\s"'`]+)/.source,
+      flags: 'i',
+      group: 2,
+      check: 'secret_value',
+    },
+    {
+      id: 'ssn',
+      description: 'A Social Security number.',
+      pattern: /\b\d{3}-\d{2}-\d{4}\b/.source,
+      check: 'ssn',
+    },
+    {
+      id: 'payment_card',
+      description: 'A payment card number.',
+      pattern: /\b\d(?:[ -]?\d){12,18}\b/.source,
+      check: 'luhn',
+    },
+  ],
+  skip_paths: ['_meta/scan-rules.yaml', '.obsidian/**'],
+  allow: [],
+}
+
+const KNOWN_CHECKS: ScanCheck[] = ['luhn', 'ssn', 'secret_value']
+
+/** Parses the text of a vault's `_meta/scan-rules.yaml`. Throws VaultScanRulesError when it is unusable. */
+export function parseScanRules(yamlText: string): ScanRules {
+  let raw: unknown
+  try {
+    raw = parseYaml(yamlText)
+  } catch (e) {
+    throw new VaultScanRulesError(`_meta/scan-rules.yaml is not valid YAML: ${e instanceof Error ? e.message.split('\n')[0] : 'unknown error'}`)
+  }
+  const root = raw !== null && typeof raw === 'object' && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {}
+  const rawRules = Array.isArray(root.rules) ? root.rules : []
+
+  const rules: ScanRule[] = []
+  for (const entry of rawRules) {
+    if (entry === null || typeof entry !== 'object') continue
+    const r = entry as Record<string, unknown>
+    if (typeof r.id !== 'string' || typeof r.pattern !== 'string') continue
+    const flags = typeof r.flags === 'string' ? r.flags : undefined
+    // A rule that does not compile is a broken safety net. Fail loudly instead
+    // of silently scanning with fewer rules.
+    try {
+      new RegExp(r.pattern, flags?.includes('i') ? 'gi' : 'g')
+    } catch {
+      throw new VaultScanRulesError(`The scan rule "${r.id}" in _meta/scan-rules.yaml has a pattern that does not compile.`)
+    }
+    const check = typeof r.check === 'string' ? r.check : undefined
+    if (check && !KNOWN_CHECKS.includes(check as ScanCheck)) {
+      throw new VaultScanRulesError(`The scan rule "${r.id}" in _meta/scan-rules.yaml uses an unknown check "${check}".`)
+    }
+    rules.push({
+      id: r.id,
+      description: typeof r.description === 'string' ? r.description : r.id,
+      pattern: r.pattern,
+      flags,
+      group: typeof r.group === 'number' ? r.group : undefined,
+      check: check as ScanCheck | undefined,
+    })
+  }
+  if (rules.length === 0) {
+    throw new VaultScanRulesError('_meta/scan-rules.yaml defines no rules.')
+  }
+
+  const skip_paths = Array.isArray(root.skip_paths) ? root.skip_paths.filter((p): p is string => typeof p === 'string') : []
+  const allow: ScanAllow[] = []
+  for (const entry of Array.isArray(root.allow) ? root.allow : []) {
+    if (entry === null || typeof entry !== 'object') continue
+    const a = entry as Record<string, unknown>
+    if (typeof a.rule !== 'string' || typeof a.path !== 'string') continue
+    allow.push({ rule: a.rule, path: a.path, text: a.text === undefined ? undefined : String(a.text) })
+  }
+  return { rules, skip_paths, allow }
+}
+
+/** Matches a vault path against an exact path or a `folder/**` pattern. */
+export function pathMatches(pattern: string, path: string): boolean {
+  if (pattern.endsWith('/**')) {
+    const prefix = pattern.slice(0, -2) // keeps the trailing slash
+    return path.startsWith(prefix)
+  }
+  return pattern === path
+}
+
+export function passesLuhn(text: string): boolean {
+  const digits = text.replace(/\D/g, '')
+  if (digits.length < 13 || digits.length > 19) return false
+  let sum = 0
+  let double = false
+  for (let i = digits.length - 1; i >= 0; i--) {
+    let d = digits.charCodeAt(i) - 48
+    if (double) {
+      d *= 2
+      if (d > 9) d -= 9
+    }
+    sum += d
+    double = !double
+  }
+  return sum % 10 === 0
+}
+
+export function isPlausibleSsn(text: string): boolean {
+  const m = /^(\d{3})-(\d{2})-(\d{4})$/.exec(text)
+  if (!m) return false
+  const area = Number(m[1])
+  if (area === 0 || area === 666 || area >= 900) return false
+  if (m[2] === '00' || m[3] === '0000') return false
+  return true
+}
+
+// A value next to a word like "password" counts as a secret when it looks
+// like one: long enough, mixing letters and digits, and not a link, a path,
+// or a placeholder such as ${VAR} or <your-key>.
+export function looksLikeSecretValue(value: string): boolean {
+  if (value.length < 8) return false
+  if (!/[A-Za-z]/.test(value) || !/\d/.test(value)) return false
+  if (/^(\[|<|\{|\$|%|~|\.{0,2}[\\/]|https?:)/i.test(value)) return false
+  if (/^[A-Za-z]:[\\/]/.test(value)) return false
+  return true
+}
+
+function runCheck(check: ScanCheck | undefined, value: string): boolean {
+  switch (check) {
+    case 'luhn': return passesLuhn(value)
+    case 'ssn': return isPlausibleSsn(value)
+    case 'secret_value': return looksLikeSecretValue(value)
+    default: return true
+  }
+}
+
+/** True when the vault's rules say this path is never scanned. */
+export function isScanSkipped(rules: ScanRules, path: string): boolean {
+  return rules.skip_paths.some(pattern => pathMatches(pattern, path))
+}
+
+/**
+ * Scans one file's content. Returns one finding per rule per line, in line
+ * order. The matched text is deliberately not part of a finding.
+ */
+export function scanContent(rules: ScanRules, path: string, content: string): ScanFinding[] {
+  if (isScanSkipped(rules, path)) return []
+
+  const lineStarts: number[] = [0]
+  for (let i = 0; i < content.length; i++) {
+    if (content.charCodeAt(i) === 10) lineStarts.push(i + 1)
+  }
+  const lineOf = (index: number): number => {
+    let lo = 0
+    let hi = lineStarts.length - 1
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1
+      if (lineStarts[mid] <= index) lo = mid
+      else hi = mid - 1
+    }
+    return lo + 1
+  }
+
+  const findings: ScanFinding[] = []
+  const seen = new Set<string>()
+  for (const rule of rules.rules) {
+    const re = new RegExp(rule.pattern, rule.flags?.includes('i') ? 'gi' : 'g')
+    let match: RegExpExecArray | null
+    while ((match = re.exec(content)) !== null) {
+      if (match[0].length === 0) {
+        re.lastIndex++
+        continue
+      }
+      const value = rule.group !== undefined ? match[rule.group] ?? '' : match[0]
+      if (!runCheck(rule.check, value)) continue
+
+      const allowed = rules.allow.some(a =>
+        a.rule === rule.id && pathMatches(a.path, path) && (a.text === undefined || match![0].includes(a.text))
+      )
+      if (allowed) continue
+
+      const line = lineOf(match.index)
+      const key = `${rule.id}:${line}`
+      if (seen.has(key)) continue
+      seen.add(key)
+      findings.push({ rule: rule.id, description: rule.description, line })
+    }
+  }
+  return findings.sort((a, b) => a.line - b.line || a.rule.localeCompare(b.rule))
+}
