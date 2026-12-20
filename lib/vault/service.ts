@@ -1,6 +1,7 @@
 import { aliasesOf, isNotePath, parseNote, titleFromPath } from './frontmatter'
 import {
-  getTree, readFile, searchCode, writeFile, VaultGitHubError,
+  getTree, hasSearchQualifier, readFile, searchCode, writeFile,
+  SEARCH_QUALIFIER_MESSAGE, VaultGitHubError, VaultSearchQueryError,
   type VaultConnection, type VaultTree,
 } from './github'
 import { checkFileName, parseSchema, validateNote, VaultSchemaError, type VaultSchema } from './schema'
@@ -222,7 +223,9 @@ export async function readNote(
 async function findAliasHolder(conn: VaultConnection, path: string): Promise<{ holder: string | null; checked: boolean }> {
   const title = titleFromPath(path)
   try {
-    const hits = await searchCode(conn, `"${title.replace(/"/g, '')}" extension:md`, 5)
+    // The title goes in as one quoted phrase, so nothing in it can act as a
+    // search qualifier.
+    const hits = await searchCode(conn, `"${title.replace(/"/g, '')}"`, 5, { extension: 'md' })
     for (const hit of hits) {
       if (hit.path === path || !isListedNote(hit.path)) continue
       const file = await readFile(conn, hit.path)
@@ -345,6 +348,9 @@ export async function searchNotes(
   try {
     const words = query.toLowerCase().split(/\s+/).filter(w => w.length > 0)
     if (words.length === 0) return failure('The search query is empty.')
+    // Refuse the whole search, not just its content half: a caller that sent
+    // a qualifier should learn that it was not honored.
+    if (hasSearchQualifier(query)) return failure(SEARCH_QUALIFIER_MESSAGE)
 
     const notes = (await getTree(conn)).files.map(f => f.path).filter(isListedNote)
     const results: SearchResult[] = notes
@@ -358,12 +364,13 @@ export async function searchNotes(
     let note = CONTENT_SEARCH_NOTE
     try {
       const seen = new Set(results.map(r => r.path))
-      for (const hit of await searchCode(conn, `${query} extension:md`, limit)) {
+      for (const hit of await searchCode(conn, query, limit, { extension: 'md' })) {
         if (seen.has(hit.path) || !isListedNote(hit.path)) continue
         seen.add(hit.path)
         results.push({ path: hit.path, title: titleFromPath(hit.path), matched: 'content', fragments: hit.fragments })
       }
     } catch (e) {
+      if (e instanceof VaultSearchQueryError) return failure(e.message)
       if (!(e instanceof VaultGitHubError)) throw e
       note = `Content search was unavailable (${e.message}), so only titles and paths were searched.`
     }
