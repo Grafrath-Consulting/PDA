@@ -211,14 +211,22 @@ export function isPlausibleSsn(text: string): boolean {
   return true
 }
 
-// A value next to a word like "password" counts as a secret when it looks
-// like one: long enough, mixing letters and digits, and not a link, a path,
-// or a placeholder such as ${VAR} or <your-key>.
-export function looksLikeSecretValue(value: string): boolean {
+// The `secret_value` check: the value next to a word like "password" looks
+// like a real secret, not prose or a pointer. This follows, step for step,
+// the definition in the header of the vault's _meta/scan-rules.yaml, which
+// the local Python scanner implements too. Change all three together.
+//
+//   1. Strip any trailing . , ; ) characters.
+//   2. It has eight or more characters.
+//   3. It has at least one letter and at least one digit.
+//   4. It does not start with [ < { $ % ~ * or / or the letters http.
+//   5. It contains no / and no backslash.
+export function looksLikeSecretValue(raw: string): boolean {
+  const value = raw.replace(/[.,;)]+$/, '')
   if (value.length < 8) return false
   if (!/[A-Za-z]/.test(value) || !/\d/.test(value)) return false
-  if (/^(\[|<|\{|\$|%|~|\.{0,2}[\\/]|https?:)/i.test(value)) return false
-  if (/^[A-Za-z]:[\\/]/.test(value)) return false
+  if (/^([[<{$%~*/]|http)/i.test(value)) return false
+  if (value.includes('/') || value.includes('\\')) return false
   return true
 }
 
