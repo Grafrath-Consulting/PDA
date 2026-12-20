@@ -4,6 +4,7 @@ import { useState, useEffect, useRef } from 'react'
 import { createClient } from '@/lib/supabase/client'
 import { AiSettingsPanel } from '@/app/components/AiSettingsPanel'
 import { McpSettingsPanel } from '@/app/components/McpSettingsPanel'
+import { VaultSettingsPanel } from '@/app/components/VaultSettingsPanel'
 
 function AccordionSection({ title, children }: { title: string; children: React.ReactNode }) {
   return (
@@ -226,6 +227,10 @@ export function UserPreferencesPanel({ email, displayName, userId, open, onClose
 
             <AccordionSection title="MCP Connections">
               <McpSettingsPanel />
+            </AccordionSection>
+
+            <AccordionSection title="Vault Connection">
+              <VaultSettingsPanel />
             </AccordionSection>
 
             <AccordionSection title="Preferences">
