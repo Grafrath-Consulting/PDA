@@ -1,6 +1,6 @@
 import { createClient } from '@/lib/supabase/server'
 import { createClient as createServiceClient } from '@supabase/supabase-js'
-import { embedQuery } from '@/lib/voyage'
+import { DEFAULT_SIMILARITY_THRESHOLD, matchBlocks } from '@/lib/blocks/semantic-search'
 
 function getServiceSupabase() {
   return createServiceClient(
@@ -25,7 +25,7 @@ export async function POST(request: Request) {
     if (!query || typeof query !== 'string' || !query.trim()) {
       return Response.json({ error: 'Missing query' }, { status: 400 })
     }
-    threshold = body?.threshold ?? 0.28
+    threshold = body?.threshold ?? DEFAULT_SIMILARITY_THRESHOLD
     limit = body?.limit ?? 20
     workspaceId = body?.workspaceId ?? null
   } catch {
@@ -33,42 +33,14 @@ export async function POST(request: Request) {
   }
 
   try {
-    const queryEmbedding = await embedQuery(query.trim())
-
     const svc = getServiceSupabase()
-    const { data: chunks, error: rpcError } = await svc.rpc('match_chunks', {
-      query_embedding: JSON.stringify(queryEmbedding),
-      match_user_id: user.id,
-      match_threshold: threshold,
-      match_count: limit * 3,
-    })
+    const matches = await matchBlocks(svc, user.id, query.trim(), { limit, workspaceId, threshold })
 
-    if (rpcError) {
-      console.error('[ai-search] RPC error:', rpcError)
-      return Response.json({ error: 'Search failed' }, { status: 500 })
-    }
-
-    // Deduplicate by block_id, keeping highest similarity and its chunk text
-    const blockScores = new Map<string, number>()
-    const blockMatchedChunks = new Map<string, string>()
-    for (const chunk of (chunks ?? [])) {
-      const existing = blockScores.get(chunk.block_id)
-      if (!existing || chunk.similarity > existing) {
-        blockScores.set(chunk.block_id, chunk.similarity)
-        blockMatchedChunks.set(chunk.block_id, chunk.chunk_text)
-      }
-    }
-
-    // Sort by similarity descending, take top N
-    const ranked = Array.from(blockScores.entries())
-      .sort((a, b) => b[1] - a[1])
-      .slice(0, limit)
-
-    if (ranked.length === 0) {
+    if (matches.length === 0) {
       return Response.json({ results: [], scores: {} })
     }
 
-    const blockIds = ranked.map(([id]) => id)
+    const blockIds = matches.map(m => m.block_id)
 
     // Fetch full block rows
     let blockQuery = svc
@@ -93,10 +65,9 @@ export async function POST(request: Request) {
 
     const scores: Record<string, number> = {}
     const matchedChunks: Record<string, string> = {}
-    for (const [id, score] of ranked) {
-      scores[id] = score
-      const chunkText = blockMatchedChunks.get(id)
-      if (chunkText) matchedChunks[id] = chunkText
+    for (const { block_id, chunk_text, similarity } of matches) {
+      scores[block_id] = similarity
+      if (chunk_text) matchedChunks[block_id] = chunk_text
     }
 
     return Response.json({ results, scores, matchedChunks })

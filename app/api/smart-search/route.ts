@@ -1,6 +1,6 @@
 import { createClient } from '@/lib/supabase/server'
 import { createClient as createServiceClient } from '@supabase/supabase-js'
-import { embedQuery } from '@/lib/voyage'
+import { matchBlocks } from '@/lib/blocks/semantic-search'
 import { getUserApiKey, getUserPrompt } from '@/lib/get-user-ai-config'
 import { parseSearchQuery, type ParsedSearchQuery } from '@/lib/parse-search-query'
 
@@ -347,35 +347,10 @@ async function runSemanticSearch(
   blockMap: Map<string, Block>
 } | null> {
   try {
-    const queryEmbedding = await embedQuery(query)
+    const matches = await matchBlocks(svc, userId, query, { limit, workspaceId })
+    if (matches.length === 0) return { scores: {}, matchedChunks: {}, blockMap: new Map<string, Block>() }
 
-    const { data: chunks, error } = await svc.rpc('match_chunks', {
-      query_embedding: JSON.stringify(queryEmbedding),
-      match_user_id: userId,
-      match_threshold: 0.28,
-      match_count: limit * 3,
-    })
-
-    if (error || !chunks) return null
-
-    // Deduplicate by block_id
-    const blockScores = new Map<string, number>()
-    const blockChunks = new Map<string, string>()
-    for (const chunk of chunks) {
-      const existing = blockScores.get(chunk.block_id)
-      if (!existing || chunk.similarity > existing) {
-        blockScores.set(chunk.block_id, chunk.similarity)
-        blockChunks.set(chunk.block_id, chunk.chunk_text)
-      }
-    }
-
-    const ranked = Array.from(blockScores.entries())
-      .sort((a, b) => b[1] - a[1])
-      .slice(0, limit)
-
-    if (ranked.length === 0) return { scores: {}, matchedChunks: {}, blockMap: new Map<string, Block>() }
-
-    const blockIds = ranked.map(([id]) => id)
+    const blockIds = matches.map(m => m.block_id)
     let blockQuery = svc
       .from('journal_blocks')
       .select('*')
@@ -391,11 +366,10 @@ async function runSemanticSearch(
 
     const scores: Record<string, number> = {}
     const matchedChunks: Record<string, string> = {}
-    for (const [id, score] of ranked) {
-      if (blockMap.has(id)) {
-        scores[id] = score
-        const chunk = blockChunks.get(id)
-        if (chunk) matchedChunks[id] = chunk
+    for (const { block_id, chunk_text, similarity } of matches) {
+      if (blockMap.has(block_id)) {
+        scores[block_id] = similarity
+        if (chunk_text) matchedChunks[block_id] = chunk_text
       }
     }
 
