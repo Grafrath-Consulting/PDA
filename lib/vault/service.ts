@@ -225,8 +225,9 @@ async function findAliasHolder(conn: VaultConnection, path: string): Promise<{ h
   try {
     const { notes } = await getSnapshot(conn, isListedNote)
     for (const note of notes) {
-      // Parsing every note is slow, and only one that has aliases can match.
-      if (note.path === path || !/^aliases\s*:/m.test(note.text)) continue
+      // Parsing every note is slow. The key can be quoted or indented, so look
+      // for the bare word and let the parser decide.
+      if (note.path === path || !/alias/i.test(note.text)) continue
       if (aliasesOf(parseNote(note.text).frontmatter).some(a => a.toLowerCase() === title)) {
         return { holder: note.path, checked: true }
       }

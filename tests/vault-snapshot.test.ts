@@ -180,6 +180,14 @@ test('says so when only titles could be searched, then recovers', async () => {
   assert.equal((await found(conn, 'approved')).results.length, 1)
 })
 
+test('finds an alias however its key is written', async () => {
+  for (const key of ['"aliases": [EXC]', "'aliases': [EXC]", '  aliases: [EXC]', 'aliases : [EXC]']) {
+    const conn = connect('one')
+    repos.one.files['Example Company.md'] = `---\n${key}\n---\nA company.`
+    assert.equal((await writeNote(conn, { path: 'EXC.md', content: 'Another note.' })).ok, false, key)
+  }
+})
+
 test('refuses a new note whose title is an existing alias', async () => {
   const conn = connect('one')
   repos.one.files['Example Company (EXC).md'] = '---\naliases:\n  - EXC\n---\nA company.'

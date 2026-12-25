@@ -166,9 +166,14 @@ function fragmentsOf(note: PreparedNote, terms: Term[]): string[] {
   })
 }
 
-/** Notes whose path holds every word of the query, shortest title first. */
+/** Notes whose path holds every word and quoted phrase of the query, shortest title first. */
 export function searchPaths(paths: string[], query: string): string[] {
-  const words = query.toLowerCase().replace(/"/g, ' ').split(/\s+/).filter(w => w.length > 0)
+  const phrases: string[] = []
+  const rest = query.toLowerCase().replace(/"([^"]*)"/g, (_, phrase: string) => {
+    phrases.push(phrase.trim())
+    return ' '
+  })
+  const words = [...phrases, ...rest.replace(/"/g, ' ').split(/\s+/)].filter(w => w.length > 0)
   if (words.length === 0) return []
   return paths
     .filter(path => {

@@ -39,6 +39,16 @@ test('requires a quoted phrase', () => {
   assert.deepEqual(paths('"sun need tomatoes" garden soil'), [])
 })
 
+test('requires a quoted phrase in a title match too', () => {
+  const titled = [
+    { path: 'Approved budget.md', text: 'Unrelated.' },
+    { path: 'Budget approved.md', text: 'Unrelated.' },
+  ].map(prepareNote)
+  assert.deepEqual(searchText(titled, '"budget approved"', 5).map(r => r.path), ['Budget approved.md'])
+  assert.deepEqual(searchPaths(titled.map(n => n.path), '"budget approved"'), ['Budget approved.md'])
+  assert.equal(searchText(titled, 'budget approved', 5).length, 2)
+})
+
 test('returns nothing when no note covers the query', () => {
   assert.deepEqual(paths('quarterly submarine inspection'), [])
   assert.deepEqual(paths('quarterly submarine inspection work'), [])
