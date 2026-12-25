@@ -9,6 +9,7 @@ npm run dev          # Dev server (auto-bumps build number)
 npm run dev:clean    # Dev server with .next cache cleared
 npm run build        # Production build (auto-bumps build number)
 npm run lint         # ESLint with Next.js rules
+npm test             # Unit tests in tests/ (no network, no database)
 npm start            # Start production server
 ```
 
@@ -56,7 +57,7 @@ Wrap the app in `page.tsx`:
 - `/api/ai/summarize` — Claude summarization using per-user encrypted API key
 - `/api/ai/embed` — Voyage AI chunk embedding (fire-and-forget on block save)
 - `/api/ai/embed/backfill` — Batch embed all un-indexed blocks
-- `/api/ai/search` — Semantic search via pgvector `match_chunks` RPC
+- `/api/ai/search` — Semantic search via pgvector `match_blocks` RPC
 - `/api/ai/test` — Validate user's API key
 - `/api/search` — Full-text ilike search on journal_blocks
 - `/api/smart-search` — LLM-assisted search: Claude (user's key) parses natural-language queries into filters, combined with Voyage semantic search
@@ -101,8 +102,9 @@ The format is documented to callers in two places, both in `lib/mcp/server.ts` a
 A vault is a GitHub repository of Markdown notes (an Obsidian vault, for example) that a user connects in Settings, Vault Connection. It is separate from the journal. `lib/mcp/vault-tools.ts` registers four more MCP tools: `vault_list`, `vault_read`, `vault_write`, and `vault_search`. The logic lives in `lib/vault/`:
 
 - `config.ts` reads and writes the `user_vault_config` row. The GitHub token is encrypted with the same scheme as the Anthropic key.
-- `github.ts` is a small REST client: the full tree in one call, read a file, create or update a file as one commit, and code search.
+- `github.ts` is a small REST client: the full tree in one call, read a file, create or update a file as one commit, the newest commit on the branch, and the whole repository as an archive.
 - `frontmatter.ts`, `schema.ts`, `scan.ts`, and `titles.ts` are pure functions with no network access: parse a note, validate it against a schema, scan it for credentials and consumer data, and check title uniqueness.
+- `tar.ts`, `snapshot.ts`, and `text-search.ts` are the search: read the archive, hold the notes in memory for a short time, and rank them.
 - `service.ts` combines them into the four operations.
 
 **Isolation**: every vault tool resolves the connection from the validated token's `userId`. No tool accepts a repository, an owner, or a token as an argument, so a caller can only reach its own user's vault. Queries on `user_vault_config` use the service-role client and must be scoped with `.eq('user_id', userId)`.
@@ -111,16 +113,18 @@ A vault is a GitHub repository of Markdown notes (an Obsidian vault, for example
 
 **What a write enforces**: the path rules (notes only, no dot folders, nothing under `_meta`), schema validation, the scan, and vault-wide unique titles without regard to case. Updating an existing note requires its `sha`, so a concurrent edit fails cleanly instead of being overwritten. A scan finding carries the rule and the line and never the matched text.
 
-**Search stays inside the connected repository.** A user's token may cover more than one repository, and GitHub code search honors a scope qualifier in the query text, so appending our own `repo:` qualifier is not a boundary. `searchCode` in `github.ts` does two things, and both must stay. It refuses search text that contains any `word:` qualifier outside double quotes. It then checks every returned item's repository against the connected `owner/repo`, without regard to case, and drops anything else without returning its path or text. The second check is the boundary; the first is a courtesy to the caller.
+**Search reads the vault itself.** GitHub code search is not used, because it returned no results for a large vault and reported them only as incomplete. `snapshot.ts` downloads the repository at the branch's newest commit, unpacks it in memory, and keeps it for ten minutes after its last use. The vault is never written to disk or to the database, and its text goes to no other service. Three rules keep users apart, and all of them must stay. Every search asks GitHub for the newest commit with the caller's own token before it looks in the cache, so a revoked token gets an error and not a saved copy. The cache key includes a hash of the token. The archive comes only from the connected `owner/repo`, so nothing in the query text can widen the search.
 
-**Known limits**: titles are checked exactly against the tree, but aliases live inside files, so the check for an existing alias equal to a new title uses GitHub code search and is best effort. Content search has the same limit: it covers only what GitHub has indexed on the default branch. The tool results say so.
+**Known limits**: search matches words and common English endings, not meaning. A vault whose notes hold more than 64 MB of text, or whose archive unpacks to more than 500 MB, cannot be searched by content. When the download fails, `vault_search` falls back to titles and says so, and a write still checks titles and warns that aliases were not checked. The first search on a cold server instance, or after a commit, downloads the whole vault.
 
 ### Semantic Search Pipeline
 
 1. On block save: `chunkText()` splits content into ~120-word overlapping windows
 2. `embedTexts()` calls Voyage AI REST API to get 512-dim vectors
 3. Chunks stored in `block_chunks` table with pgvector `vector(512)` column
-4. Search: query embedded → `match_chunks` RPC (cosine similarity) → deduplicate by block_id → return ranked blocks with scores and matched chunk text
+4. Search: query embedded → `matchBlocks()` in `lib/blocks/semantic-search.ts` → `match_blocks` RPC (cosine similarity) → ranked blocks, one row each, with the score and the best chunk's text
+
+`match_blocks` compares every chunk the user has. Do not add an ivfflat or hnsw index to `block_chunks.embedding` without measuring it against these exact results; the first one was built on an empty table and hid most matches. The workspace, scratchpad, and deleted filters belong inside the function, before its limit. `match_chunks` is the older version and has no callers.
 
 ## Environment Variables
 

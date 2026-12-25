@@ -37,11 +37,6 @@ export interface WriteResult {
   htmlUrl: string | null
 }
 
-export interface CodeSearchHit {
-  path: string
-  fragments: string[]
-}
-
 export class VaultGitHubError extends Error {
   constructor(public status: number, message: string) {
     super(message)
@@ -221,73 +216,25 @@ export async function writeFile(
   }
 }
 
-export const SEARCH_QUALIFIER_MESSAGE =
-  'The search is limited to the connected vault, and search qualifiers such as repo: or org: are not accepted. ' +
-  'Use plain words. To search for a word followed by a colon, put it inside double quotes.'
+const SHA_RE = /^[0-9a-f]{40,64}$/
 
-/** Thrown when search text carries a qualifier that could change what GitHub searches. */
-export class VaultSearchQueryError extends VaultGitHubError {
-  constructor() {
-    super(400, SEARCH_QUALIFIER_MESSAGE)
-  }
+/** The newest commit on the branch. */
+export async function getHeadCommit(conn: VaultConnection): Promise<string> {
+  const res = await gh(conn, repoUrl(conn, `/commits/${encodeURIComponent(conn.branch)}`), { accept: 'application/vnd.github.sha' })
+  if (!res.ok) await fail(res, 'read the branch')
+  const sha = (await res.text()).trim()
+  if (!SHA_RE.test(sha)) throw new VaultGitHubError(502, 'GitHub returned an unexpected reply while trying to read the branch.')
+  return sha
 }
 
 /**
- * True when search text contains a GitHub search qualifier: a word followed
- * by a colon, such as repo:, org:, user:, in:, or is:. A qualifier can widen
- * a search beyond the connected repository when the token covers more than
- * one, so none is accepted, whatever its name. Text inside a closed pair of
- * double quotes is a phrase and is left alone.
- *
- * This is the first line of defense only. The boundary is the check on every
- * returned item in searchCode.
+ * The whole repository at one commit, as a stream of gzipped tar bytes.
+ * GitHub answers with a redirect to its download host. fetch follows it and
+ * drops the Authorization header, because the host is different.
  */
-export function hasSearchQualifier(text: string): boolean {
-  const outsideQuotes = text.replace(/"[^"]*"/g, ' ')
-  return /[A-Za-z_][A-Za-z0-9_.-]*:/.test(outsideQuotes)
-}
-
-/**
- * Searches file content with GitHub code search, limited to the connected
- * repository. `terms` is the caller's text; this function adds the scope
- * itself and refuses terms that carry a qualifier of their own.
- *
- * Every returned item is checked against the connected repository, and an
- * item from anywhere else is dropped without its path or its text being
- * returned. That check is what keeps a search inside the vault.
- *
- * Code search covers only what GitHub has indexed on the repository's default
- * branch, so a note written minutes ago may not appear.
- */
-export async function searchCode(
-  conn: VaultConnection,
-  terms: string,
-  limit: number,
-  options?: { extension?: string }
-): Promise<CodeSearchHit[]> {
-  if (hasSearchQualifier(terms)) throw new VaultSearchQueryError()
-
-  const extension = options?.extension && /^[A-Za-z0-9]+$/.test(options.extension) ? ` extension:${options.extension}` : ''
-  const q = `${terms}${extension} repo:${conn.owner}/${conn.repo}`
-  const url = `${API}/search/code?q=${encodeURIComponent(q)}&per_page=${Math.min(Math.max(limit, 1), 50)}`
-  const res = await gh(conn, url, { accept: 'application/vnd.github.text-match+json' })
-  if (res.status === 422) return [] // GitHub could not parse the query, or the repository is not indexed yet.
-  if (!res.ok) await fail(res, 'search the vault')
-  const data = await res.json() as {
-    items?: { path?: string; repository?: { full_name?: string }; text_matches?: { fragment?: string }[] }[]
-  }
-
-  const connected = `${conn.owner}/${conn.repo}`.toLowerCase()
-  const hits: CodeSearchHit[] = []
-  for (const item of data.items ?? []) {
-    // GitHub treats owner and repository names without regard to case. An
-    // item with no repository named is treated as foreign.
-    if (item.repository?.full_name?.toLowerCase() !== connected) continue
-    if (!item.path) continue
-    hits.push({
-      path: item.path,
-      fragments: (item.text_matches ?? []).map(m => m.fragment ?? '').filter(f => f.length > 0).slice(0, 3),
-    })
-  }
-  return hits
+export async function downloadArchive(conn: VaultConnection, commit: string): Promise<ReadableStream<Uint8Array>> {
+  if (!SHA_RE.test(commit)) throw new VaultGitHubError(400, 'The commit is not valid.')
+  const res = await gh(conn, repoUrl(conn, `/tarball/${commit}`), { signal: AbortSignal.timeout(45_000) })
+  if (!res.ok || !res.body) await fail(res, 'download the vault')
+  return res.body as ReadableStream<Uint8Array>
 }

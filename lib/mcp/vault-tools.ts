@@ -96,12 +96,12 @@ export function registerVaultTools(server: McpServer, deps: ToolDeps) {
 
   server.registerTool('vault_search', {
     description:
-      'Search the user\'s vault. Matches note titles and paths exactly as they are now, and note content through GitHub code search. ' +
-      'Content search covers only what GitHub has indexed on the repository\'s default branch, so a note written in the last few minutes may be missing; the result says so. ' +
-      'The search is limited to the connected vault. Search qualifiers such as repo:, org:, or in: are not accepted, and a query that contains one is refused. ' +
+      'Search the titles and full text of the user\'s vault, as of its newest commit. Results are ranked, best first, with matching passages. ' +
+      'It matches words and their common endings, not meaning, so name the people, products, and terms the note would use, and try other words if the first search misses. ' +
+      'Put a phrase in double quotes to require it exactly. The first search after a change takes a few seconds. ' +
       'Check here before answering questions about the user\'s people, organizations, projects, or past decisions, and before creating a note that may already exist.',
     inputSchema: {
-      query: z.string().min(1).max(200).describe('Plain words to look for. Every word must appear in a title or path to match by title. A word followed by a colon is read as a search qualifier and refused, unless it is inside double quotes.'),
+      query: z.string().min(1).max(200).describe('Words to look for, or a question. Notes that match more of the rarer words rank higher.'),
       limit: z.number().int().min(1).max(50).optional().describe('Max results, default 20.'),
     },
   }, async ({ query, limit }) => withVault(deps, async conn => {

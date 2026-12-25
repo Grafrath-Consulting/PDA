@@ -4,6 +4,8 @@ import { buildMcpServer } from '@/lib/mcp/server'
 
 // Force Node runtime so jsonwebtoken-style crypto and the Supabase client work.
 export const runtime = 'nodejs'
+// A vault search may have to download the whole vault first.
+export const maxDuration = 60
 // MCP servers are dynamic per-request.
 export const dynamic = 'force-dynamic'
 

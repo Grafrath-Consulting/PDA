@@ -6,7 +6,7 @@ import { afterCursorFilter, decodeCursor, takePage } from './block-cursor'
 import { registerVaultTools } from './vault-tools'
 import { createBlockFromMcp, updateBlockFromMcp } from '@/lib/blocks/save'
 import { toStorageHtml, htmlToPlainText as htmlToText } from '@/lib/blocks/content-html'
-import { embedQuery } from '@/lib/voyage'
+import { matchBlocks } from '@/lib/blocks/semantic-search'
 import { versionString } from '@/lib/version'
 
 // Project a raw journal_blocks row (as returned by the save helpers) into the
@@ -275,41 +275,30 @@ function registerSearchBlocks(server: McpServer, deps: ToolDeps) {
     if (m === 'semantic') {
       if (!process.env.VOYAGE_API_KEY) return err('embedding_not_configured')
 
-      const queryEmbedding = await embedQuery(query.trim())
-      const { data: chunks, error: rpcError } = await deps.svc.rpc('match_chunks', {
-        query_embedding: JSON.stringify(queryEmbedding),
-        match_user_id: deps.userId,
-        match_threshold: 0.28,
-        match_count: lim * 3,
-      })
-      if (rpcError) return err(rpcError.message)
-
-      const blockScores = new Map<string, number>()
-      const blockMatchedChunks = new Map<string, string>()
-      for (const chunk of (chunks ?? []) as { block_id: string; similarity: number; chunk_text: string }[]) {
-        const existing = blockScores.get(chunk.block_id)
-        if (!existing || chunk.similarity > existing) {
-          blockScores.set(chunk.block_id, chunk.similarity)
-          blockMatchedChunks.set(chunk.block_id, chunk.chunk_text)
-        }
+      let matches
+      try {
+        matches = await matchBlocks(deps.svc, deps.userId, query.trim(), { limit: lim, workspaceId: workspace_id })
+      } catch (e) {
+        console.error('[mcp search_blocks] Error:', e)
+        return err('Semantic search failed. Try again, or use mode="text".')
       }
-      const ranked = Array.from(blockScores.entries()).sort((a, b) => b[1] - a[1]).slice(0, lim)
-      if (ranked.length === 0) return ok({ results: [] })
+      if (matches.length === 0) return ok({ results: [] })
 
       let blockQuery = deps.svc
         .from('journal_blocks')
         .select('id, content, entry_type, status, workspace_id, created_at')
-        .in('id', ranked.map(([id]) => id))
+        .in('id', matches.map(m => m.block_id))
         .eq('user_id', deps.userId)
         .eq('is_scratch', false)
         .is('deleted_at', null)
       if (workspace_id) blockQuery = blockQuery.eq('workspace_id', workspace_id)
 
-      const { data: blocks } = await blockQuery
+      const { data: blocks, error: blocksError } = await blockQuery
+      if (blocksError) return err(blocksError.message)
       const blockMap = new Map((blocks ?? []).map(b => [b.id, b]))
-      const results = ranked
-        .map(([id, score]) => {
-          const b = blockMap.get(id)
+      const results = matches
+        .map(({ block_id, chunk_text, similarity }) => {
+          const b = blockMap.get(block_id)
           if (!b) return null
           return {
             id: b.id,
@@ -318,8 +307,8 @@ function registerSearchBlocks(server: McpServer, deps: ToolDeps) {
             status: b.status,
             created_at: b.created_at,
             text: htmlToText(b.content),
-            matched_chunk: blockMatchedChunks.get(id) ?? null,
-            similarity: Number(score.toFixed(3)),
+            matched_chunk: chunk_text,
+            similarity: Number(similarity.toFixed(3)),
           }
         })
         .filter(Boolean)

@@ -1,7 +1,6 @@
 import { aliasesOf, isNotePath, parseNote, titleFromPath } from './frontmatter'
 import {
-  getTree, hasSearchQualifier, readFile, searchCode, writeFile,
-  SEARCH_QUALIFIER_MESSAGE, VaultGitHubError, VaultSearchQueryError,
+  getTree, readFile, writeFile, VaultGitHubError,
   type VaultConnection, type VaultTree,
 } from './github'
 import { checkFileName, parseSchema, validateNote, VaultSchemaError, type VaultSchema } from './schema'
@@ -9,6 +8,8 @@ import {
   DEFAULT_SCAN_RULES, parseScanRules, scanContent, VaultScanRulesError,
   type ScanFinding, type ScanRules,
 } from './scan'
+import { getSnapshot } from './snapshot'
+import { hasWords, searchPaths, searchText, type TextSearchHit } from './text-search'
 import { findRedundantAliases, findTitleCollisions, type TitleCollision } from './titles'
 
 // The vault operations behind the MCP tools. Each takes the calling user's
@@ -217,21 +218,18 @@ export async function readNote(
   }
 }
 
-// Titles are checked exactly against the tree. Aliases live inside files, so
-// an existing note whose alias equals the new title can only be found by
-// content search, which is best effort: GitHub's index can lag.
+// Titles are checked against the tree. Aliases live inside files, so an
+// existing note whose alias equals the new title is found by reading them.
 async function findAliasHolder(conn: VaultConnection, path: string): Promise<{ holder: string | null; checked: boolean }> {
-  const title = titleFromPath(path)
+  const title = titleFromPath(path).toLowerCase()
   try {
-    // The title goes in as one quoted phrase, so nothing in it can act as a
-    // search qualifier.
-    const hits = await searchCode(conn, `"${title.replace(/"/g, '')}"`, 5, { extension: 'md' })
-    for (const hit of hits) {
-      if (hit.path === path || !isListedNote(hit.path)) continue
-      const file = await readFile(conn, hit.path)
-      if (!file) continue
-      const aliases = aliasesOf(parseNote(file.content).frontmatter).map(a => a.toLowerCase())
-      if (aliases.includes(title.toLowerCase())) return { holder: hit.path, checked: true }
+    const { notes } = await getSnapshot(conn, isListedNote)
+    for (const note of notes) {
+      // Parsing every note is slow, and only one that has aliases can match.
+      if (note.path === path || !/^aliases\s*:/m.test(note.text)) continue
+      if (aliasesOf(parseNote(note.text).frontmatter).some(a => a.toLowerCase() === title)) {
+        return { holder: note.path, checked: true }
+      }
     }
     return { holder: null, checked: true }
   } catch (e) {
@@ -309,9 +307,9 @@ export async function writeNote(conn: VaultConnection, input: WriteNoteInput): P
           { collisions: [{ name: titleFromPath(path), existingPath: alias.holder }] }
         )
       }
-      warnings.push(alias.checked
-        ? 'Existing aliases were checked with GitHub content search, which can miss notes written in the last few minutes.'
-        : 'Existing aliases could not be checked because GitHub content search was unavailable. Titles were checked.')
+      if (!alias.checked) {
+        warnings.push('Existing aliases could not be checked because the vault could not be downloaded. Titles were checked.')
+      }
     }
 
     const written = await writeFile(conn, path, content, cleanCommitMessage(input.message, path, !!existing), input.sha)
@@ -330,52 +328,30 @@ export async function writeNote(conn: VaultConnection, input: WriteNoteInput): P
   }
 }
 
-export interface SearchResult {
-  path: string
-  title: string
-  matched: 'title' | 'content'
-  fragments?: string[]
-}
-
-export const CONTENT_SEARCH_NOTE =
-  'Content matches come from GitHub code search, which covers only what GitHub has indexed on the repository\'s default branch. A note written in the last few minutes may be missing.'
-
 export async function searchNotes(
   conn: VaultConnection,
   query: string,
   limit: number
-): Promise<{ ok: true; results: SearchResult[]; note: string } | Failure> {
+): Promise<{ ok: true; results: TextSearchHit[]; note: string } | Failure> {
   try {
-    const words = query.toLowerCase().split(/\s+/).filter(w => w.length > 0)
-    if (words.length === 0) return failure('The search query is empty.')
-    // Refuse the whole search, not just its content half: a caller that sent
-    // a qualifier should learn that it was not honored.
-    if (hasSearchQualifier(query)) return failure(SEARCH_QUALIFIER_MESSAGE)
-
-    const notes = (await getTree(conn)).files.map(f => f.path).filter(isListedNote)
-    const results: SearchResult[] = notes
-      .filter(path => {
-        const haystack = path.toLowerCase()
-        return words.every(w => haystack.includes(w))
-      })
-      .sort((a, b) => titleFromPath(a).length - titleFromPath(b).length)
-      .map(path => ({ path, title: titleFromPath(path), matched: 'title' as const }))
-
-    let note = CONTENT_SEARCH_NOTE
+    if (!hasWords(query)) return failure('The search query has no words in it.')
     try {
-      const seen = new Set(results.map(r => r.path))
-      for (const hit of await searchCode(conn, query, limit, { extension: 'md' })) {
-        if (seen.has(hit.path) || !isListedNote(hit.path)) continue
-        seen.add(hit.path)
-        results.push({ path: hit.path, title: titleFromPath(hit.path), matched: 'content', fragments: hit.fragments })
+      const { commit, notes } = await getSnapshot(conn, isListedNote)
+      return {
+        ok: true,
+        results: searchText(notes, query, limit),
+        note: `Searched the titles and text of all ${notes.length.toLocaleString('en-US')} notes as of commit ${commit.slice(0, 7)}, the newest one. ` +
+          'This matches words, not meaning, so if a note seems to be missing, try other words for the same thing.',
       }
     } catch (e) {
-      if (e instanceof VaultSearchQueryError) return failure(e.message)
       if (!(e instanceof VaultGitHubError)) throw e
-      note = `Content search was unavailable (${e.message}), so only titles and paths were searched.`
+      const paths = (await getTree(conn)).files.map(f => f.path).filter(isListedNote)
+      return {
+        ok: true,
+        results: searchPaths(paths, query).slice(0, limit).map(path => ({ path, title: titleFromPath(path), matched: 'title' as const })),
+        note: `Only titles and paths were searched, because the text of the notes was unavailable (${e.message}). No result here does not mean that no note covers this.`,
+      }
     }
-
-    return { ok: true, results: results.slice(0, limit), note }
   } catch (e) {
     return fromError(e)
   }
