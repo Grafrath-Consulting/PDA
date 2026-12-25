@@ -11,7 +11,7 @@ import { createServerClient } from '@supabase/ssr'
 const PUBLIC_PATHS = ['/login', '/auth/callback', '/api/mcp', '/api/oauth/', '/.well-known/']
 
 export async function middleware(request: NextRequest) {
-  const { pathname } = request.nextUrl
+  const { pathname, search } = request.nextUrl
 
   if (PUBLIC_PATHS.some((p) => pathname.startsWith(p))) {
     return NextResponse.next()
@@ -43,7 +43,9 @@ export async function middleware(request: NextRequest) {
   if (!user) {
     const loginUrl = request.nextUrl.clone()
     loginUrl.pathname = '/login'
-    loginUrl.searchParams.set('next', pathname)
+    // Keep the query, so a link to a card (?card=<id>) still opens it after sign-in.
+    loginUrl.search = ''
+    loginUrl.searchParams.set('next', pathname + search)
     return NextResponse.redirect(loginUrl)
   }
 
