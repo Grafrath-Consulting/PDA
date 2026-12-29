@@ -13,7 +13,7 @@ import { useActionHistory } from '@/context/ActionHistoryContext'
 import { blockTitle } from '@/lib/block-title'
 import { htmlToPlainText } from '@/lib/blocks/content-html'
 import { describeSecrets, findNewSecrets, type CardSecret } from '@/lib/blocks/secret-scan'
-import { SecretPrompt, SecretWarning } from './SecretWarning'
+import { SecretPrompt, SecretWarning, holdUnsavedEdit } from './SecretWarning'
 import { useDateFormat } from '@/context/DateFormatContext'
 import {
   formatTimestamp, formatDatePart, zonedParts, zonedDateStr, zonedToUtcIso,
@@ -599,8 +599,6 @@ export function JournalBlock(props: Props) {
 
   const [showHistory, setShowHistory] = useState(false)
   const [menuState, setMenuState] = useState<MenuState | null>(null)
-  const menuStateRef = useRef<MenuState | null>(null)
-  menuStateRef.current = menuState
   const [popoverOpen, setPopoverOpen] = useState(false)
   const [dateWarning, setDateWarning] = useState<string | null>(null)
   const dateWarningTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
@@ -662,6 +660,7 @@ export function JournalBlock(props: Props) {
   const secretPromptResolveRef = useRef<((save: boolean) => void) | null>(null)
   const secretPromptRef = useRef<Promise<boolean> | null>(null)
   const approvedSecretsRef = useRef<Set<string>>(new Set())  // memory only
+  const removedRef = useRef(false)  // the user deleted the card, so its text can go
   // One stable function per card, so a card can tell whether it is the one registered
   const deactivateSelfRef = useRef(() => { saveExistingBlock() })
   // After "Keep editing", put the cursor back once the prompt is off the page,
@@ -672,6 +671,9 @@ export function JournalBlock(props: Props) {
     refocusAfterPromptRef.current = false
     getEditor()?.focus()
   }, [secretPrompt])
+  // When the card leaves the page with an unapproved secret in it, the page asks instead
+  const handOverRef = useRef(() => {})
+  useEffect(() => () => handOverRef.current(), [])
 
   const editorRef = useRef<TipTapEditorHandle>(null)
   // Fallback handle from onReady callback — next/dynamic doesn't always forward refs
@@ -1149,7 +1151,12 @@ export function JournalBlock(props: Props) {
     }
 
     window.getSelection()?.removeAllRanges()
-    await executeAction(action, selText, menuState.selHTML)
+    // Cut asks later, about what is left, because it may be removing the secret
+    if (action.type !== 'delete_selection') {
+      const cleared = clearedToSave()
+      if (cleared !== true && !(await cleared)) return
+    }
+    await executeAction(action, selText, menuState.selHTML, menuState)
   }
 
   async function handleToolbarAction(action: SelectionAction) {
@@ -1161,7 +1168,7 @@ export function JournalBlock(props: Props) {
     await executeAction(action, fullText)
   }
 
-  async function executeAction(action: SelectionAction, selText: string, selHTML?: string) {
+  async function executeAction(action: SelectionAction, selText: string, selHTML?: string, selection?: MenuState) {
     const p = propsRef.current as ExistingBlockProps
     if (!p.block) return
     const block = p.block
@@ -1178,8 +1185,8 @@ export function JournalBlock(props: Props) {
       const editor = getEditor()
       let newContent: string
       if (editor) {
-        const from = menuStateRef.current?.editorFrom ?? 0
-        const to = menuStateRef.current?.editorTo ?? 0
+        const from = selection?.editorFrom ?? 0
+        const to = selection?.editorTo ?? 0
         if (from > 0 && to > from) {
           newContent = editor.deleteRange(from, to)
         } else {
@@ -1314,8 +1321,8 @@ export function JournalBlock(props: Props) {
       // Prefer deleting via ProseMirror positions (handles selections crossing
       // mark boundaries); fall back to text-node surgery on the HTML string.
       const editor = getEditor()
-      const from = menuStateRef.current?.editorFrom ?? 0
-      const to = menuStateRef.current?.editorTo ?? 0
+      const from = selection?.editorFrom ?? 0
+      const to = selection?.editorTo ?? 0
       let newContent: string
       if (editor && from > 0 && to > from) {
         newContent = editor.deleteRange(from, to)
@@ -1330,6 +1337,14 @@ export function JournalBlock(props: Props) {
       if (newContent === currentContent) {
         setErrorMessage('Could not delete the selection — try editing the text directly.')
         return
+      }
+      if (findNewSecrets(newContent, [block.content, block.draft_content]).some(s => !approvedSecretsRef.current.has(s.key))) {
+        // The cut stays in the editor either way; only the save waits
+        if (!editor || from === 0) editor?.setContent(newContent)
+        liveHTMLRef.current = newContent
+        liveTextRef.current = htmlToText(newContent)
+        const cleared = clearedToSave()
+        if (cleared !== true && !(await cleared)) return
       }
       const isEmpty = !htmlToText(newContent).trim()
       const newStatus: BlockStatus = isEmpty ? 'archived' : 'active'
@@ -1401,6 +1416,19 @@ export function JournalBlock(props: Props) {
   // The save callbacks are memoized once, so they reach these through a ref.
   const secretGateRef = useRef({ pausedForSecrets, clearedToSave })
   secretGateRef.current = { pausedForSecrets, clearedToSave }
+
+  handOverRef.current = () => {
+    const block = propsRef.current.block
+    if (isNewEntry || !block || removedRef.current) return
+    if (!focusedRef.current && !secretPromptRef.current && !secretWarning) return
+    const found = unapprovedSecrets()
+    if (found.length === 0) return
+    clearAutosaveTimer()
+    clearDraftTimer()
+    clearCommitTimer()
+    if (deactivatePreviousBlock === deactivateSelfRef.current) deactivatePreviousBlock = null
+    holdUnsavedEdit({ block, html: liveHTMLRef.current, findings: describeSecrets(found) })
+  }
 
   function approveSecrets() {
     unapprovedSecrets().forEach(secret => approvedSecretsRef.current.add(secret.key))
@@ -2160,6 +2188,7 @@ export function JournalBlock(props: Props) {
     const deletedAt = new Date().toISOString()
     const { error } = await supabase.from('journal_blocks').update({ deleted_at: deletedAt }).eq('id', p.block.id)
     if (error) { setErrorMessage(`Failed to delete entry: ${error.message}`); return }
+    removedRef.current = true
     p.onRemove(p.block.id)
     p.onBlockArchived?.({ ...p.block, deleted_at: deletedAt })
     recordAction({ type: 'delete', blockId: p.block.id, blockTitle: blockTitle(p.block.content), block: p.block }, { toast: true })

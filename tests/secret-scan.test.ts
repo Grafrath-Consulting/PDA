@@ -22,6 +22,12 @@ test('finds a password however it is formatted', () => {
   ]) assert.equal(count(html), 1, html)
 })
 
+test('an empty label does not hide the one after it', () => {
+  assert.equal(count(`<p>Password:</p><p>API key: ${FAKE_PASSWORD}</p>`), 1)
+  assert.equal(count(`<p>pw: pw: ${FAKE_PASSWORD}</p>`), 1)
+  assert.equal(count(`<p>Recovery key:</p><p>Backup code: ${FAKE_PASSWORD}</p>`), 1)
+})
+
 test('finds recovery keys and known token formats', () => {
   assert.equal(count('<p>Example emergency recovery key (put into KeePass): <strong>0ABCDEFGH1JKLMNP2QRS</strong></p>'), 1)
   assert.equal(count('<p>Backup codes: 1234-abcd-5678</p>'), 1)
@@ -55,6 +61,34 @@ test('only a secret that is new to the card counts', () => {
   assert.equal(findNewSecrets(`<p>An edit</p>${old}`, [old]).length, 0)
   assert.equal(findNewSecrets(`${old}<p>${FAKE_GITHUB}</p>`, [old]).length, 1)
   assert.equal(findNewSecrets(old, [null, undefined, '']).length, 1)
+})
+
+test('finds a secret in the address behind a link', () => {
+  for (const href of [
+    `https://example.test/?access_token=${FAKE_PASSWORD}`,
+    `https://example.test/?a=1&amp;key=${FAKE_GITHUB}`,
+    'https://sam:Zz9made-up@example.test/',
+    `https://example.test/?next=${encodeURIComponent(`/x?password=${FAKE_PASSWORD}`)}`,
+  ]) {
+    const found = findSecrets(`<p>Notes</p><p><a href="${href}">here</a></p>`)
+    assert.equal(found.length, 1, href)
+    assert.equal(found[0].line, 2)
+  }
+  assert.equal(count('<p><a href="https://example.test/p/4111111111111111?q=100%">post</a></p>'), 0)
+  assert.equal(count(`<p><img src="data:image/png;base64,${FAKE_GITHUB}"></p>`), 0)
+})
+
+test('tells one private key from another', () => {
+  const pem = (body: string, end = true) =>
+    ['-----BEGIN ' + 'PRIVATE KEY-----', body.repeat(12), body.repeat(8), ...(end ? ['-----END ' + 'PRIVATE KEY-----'] : [])].map(l => `<p>${l}</p>`).join('')
+  const old = pem('MIIx')
+  assert.equal(count(old), 1)
+  assert.equal(findNewSecrets(old + '<p>An edit</p>', [old]).length, 0)
+  assert.equal(findNewSecrets(old + pem('QUJD'), [old]).length, 1)
+  assert.equal(findNewSecrets(pem('QUJD'), [old]).length, 1)
+  const open = pem('MIIx', false)
+  assert.equal(findNewSecrets(open + '<p>A later remark</p>', [open]).length, 0)
+  assert.equal(findNewSecrets(old.replace(/<\/p><p>/g, '\\n'), [old]).length, 0)
 })
 
 test('reads tables and entities as text', () => {

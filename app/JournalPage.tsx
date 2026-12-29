@@ -8,6 +8,7 @@ const EmojiPicker = lazy(() => import('@emoji-mart/react'))
 import { createClient } from '@/lib/supabase/client'
 import { Block, Context } from './types'
 import { JournalBlock } from './components/JournalBlock'
+import { HeldEditPrompt } from './components/SecretWarning'
 import { BlockFeed } from './components/BlockFeed'
 import { ContextFilter } from './components/ContextFilter'
 import { UserPreferencesPanel } from '@/components/UserPreferencesPanel'
@@ -2649,6 +2650,12 @@ export function JournalPage({ userId, email, displayName }: Props) {
       </div>
 
 {reportOpen && <ReportModal userId={userId} onClose={() => setReportOpen(false)} />}
+
+      {/* A card from another view must not be added to this one, so update only what is here */}
+      <HeldEditPrompt onSaved={(b) => {
+        if (scratchBlock?.id === b.id) setScratchBlock(b)
+        else if ([...blocks, ...pinnedBlocks].some(x => x.id === b.id)) handleBlockUpdate(b)
+      }} />
 
       <PropertiesManager open={propsManagerOpen} onClose={() => setPropsManagerOpen(false)} userId={userId} />
 

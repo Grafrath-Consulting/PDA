@@ -99,9 +99,9 @@ The format is documented to callers in two places, both in `lib/mcp/server.ts` a
 
 ### Secret check on cards
 
-`lib/blocks/secret-scan.ts` looks for passwords, keys, Social Security numbers, and card numbers in a card before it is saved. It uses `DEFAULT_SCAN_RULES` from `lib/vault/scan.ts` and adds rules for looser notes, such as "pw: ...", a recovery key, or a label and its value in adjacent table cells. Card-only rules belong in this file, because the defaults mirror the reference vault. It scans the card's words without formatting, so a bold password is found too. Only a secret that is new to the card counts.
+`lib/blocks/secret-scan.ts` looks for passwords, keys, Social Security numbers, and card numbers in a card before it is saved. It uses `DEFAULT_SCAN_RULES` from `lib/vault/scan.ts` and adds rules for looser notes, such as "pw: ...", a recovery key, or a label and its value in adjacent table cells. Card-only rules belong in this file, because the defaults mirror the reference vault. It scans the card's words without formatting, so a bold password is found too, and it also reads the addresses behind links. Only a secret that is new to the card counts.
 
-- **In the editor** (`JournalBlock.tsx`), autosaves and drafts pause and the card shows a warning, while leaving the card opens a prompt. The user can always choose "Save anyway". Any new code that writes typed text must go through `pausedForSecrets()` for a background save or `clearedToSave()` for one the user started.
+- **In the editor** (`JournalBlock.tsx`), autosaves and drafts pause and the card shows a warning, while leaving the card opens a prompt. The user can always choose "Save anyway". Any new code that writes typed text must go through `pausedForSecrets()` for a background save or `clearedToSave()` for one the user started. If the card leaves the page first, as it does when the workspace or a filter changes, `HeldEditPrompt` in `SecretWarning.tsx` keeps the text in memory and asks whether to save or discard it.
 - **Over MCP** (`save.ts`), `create_block`, `update_block`, and `update_scratchpad` refuse the save and name the kind and the line. The `allow_secrets` argument overrides the refusal and is meant for use only after the user says yes.
 
 ### Vault Tools
