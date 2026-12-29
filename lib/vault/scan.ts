@@ -1,14 +1,14 @@
-import { parse as parseYaml } from 'yaml'
-
 // Scans note content for things that must never be committed to a vault:
 // credentials and consumer data. The rules come from the vault's own
 // `_meta/scan-rules.yaml`; DEFAULT_SCAN_RULES below is the fallback for a
-// vault that has no such file. Pure logic, no network.
+// vault that has no such file; scan-rules.ts reads the vault's file. Pure
+// logic, no network. The editor uses this in the browser too, through
+// lib/blocks/secret-scan.ts, so keep the YAML parser out of it.
 //
 // A finding never carries the matched text. Reports name the rule and the
 // line, so a secret is not echoed back through a tool result or a log.
 
-type ScanCheck = 'luhn' | 'ssn' | 'secret_value'
+export type ScanCheck = 'luhn' | 'ssn' | 'secret_value'
 
 export interface ScanRule {
   id: string
@@ -36,8 +36,6 @@ export interface ScanFinding {
   description: string
   line: number
 }
-
-export class VaultScanRulesError extends Error {}
 
 // The bundled default: a copy of the rules in the reference vault's
 // _meta/scan-rules.yaml. Patterns are written as regex literals so they read
@@ -126,95 +124,6 @@ export const DEFAULT_SCAN_RULES: ScanRules = {
   allow: [],
 }
 
-const KNOWN_CHECKS: ScanCheck[] = ['luhn', 'ssn', 'secret_value']
-
-/** Parses the text of a vault's `_meta/scan-rules.yaml`. Throws VaultScanRulesError when it is unusable. */
-export function parseScanRules(yamlText: string): ScanRules {
-  let raw: unknown
-  try {
-    raw = parseYaml(yamlText)
-  } catch (e) {
-    throw new VaultScanRulesError(`_meta/scan-rules.yaml is not valid YAML: ${e instanceof Error ? e.message.split('\n')[0] : 'unknown error'}`)
-  }
-  const root = raw !== null && typeof raw === 'object' && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {}
-
-  // The rules file is a safety net, so it is read strictly. Anything this
-  // parser does not understand rejects the whole file, which blocks writes,
-  // instead of being dropped and leaving the scan quietly weaker than its
-  // author meant.
-  if (!Array.isArray(root.rules) || root.rules.length === 0) {
-    throw new VaultScanRulesError('_meta/scan-rules.yaml defines no rules. "rules" must be a list with at least one rule.')
-  }
-
-  const rules: ScanRule[] = []
-  root.rules.forEach((entry: unknown, index: number) => {
-    const where = `Rule ${index + 1} in _meta/scan-rules.yaml`
-    if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) {
-      throw new VaultScanRulesError(`${where} is not a set of fields.`)
-    }
-    const r = entry as Record<string, unknown>
-    if (typeof r.id !== 'string' || r.id.trim().length === 0) {
-      throw new VaultScanRulesError(`${where} has no "id", or its "id" is not text.`)
-    }
-    const name = `The scan rule "${r.id}" in _meta/scan-rules.yaml`
-    if (typeof r.pattern !== 'string' || r.pattern.length === 0) {
-      throw new VaultScanRulesError(`${name} has no "pattern", or its "pattern" is not text.`)
-    }
-    if (r.description !== undefined && typeof r.description !== 'string') {
-      throw new VaultScanRulesError(`${name} has a "description" that is not text.`)
-    }
-
-    // "i" is the only flag the rules file supports. Any other flag would
-    // change what the pattern matches, so it is refused, not ignored.
-    if (r.flags !== undefined && (typeof r.flags !== 'string' || /[^i]/.test(r.flags))) {
-      throw new VaultScanRulesError(`${name} uses flags other than "i". Only "i" (ignore case) is supported.`)
-    }
-    const flags = typeof r.flags === 'string' && r.flags.length > 0 ? 'i' : undefined
-
-    let groupCount: number
-    try {
-      new RegExp(r.pattern, flags ? 'gi' : 'g')
-      // Matching the pattern-or-nothing against an empty string always
-      // succeeds, and the result's length gives the number of capture groups.
-      groupCount = new RegExp(`${r.pattern}|`).exec('')!.length - 1
-    } catch {
-      throw new VaultScanRulesError(`${name} has a pattern that does not compile.`)
-    }
-
-    if (r.group !== undefined) {
-      if (typeof r.group !== 'number' || !Number.isInteger(r.group) || r.group < 0) {
-        throw new VaultScanRulesError(`${name} has a "group" that is not a whole number of zero or more.`)
-      }
-      if (r.group > groupCount) {
-        throw new VaultScanRulesError(`${name} names capture group ${r.group}, but its pattern has only ${groupCount}.`)
-      }
-    }
-
-    if (r.check !== undefined && (typeof r.check !== 'string' || !KNOWN_CHECKS.includes(r.check as ScanCheck))) {
-      throw new VaultScanRulesError(`${name} uses an unknown check. The known checks are: ${KNOWN_CHECKS.join(', ')}.`)
-    }
-
-    rules.push({
-      id: r.id,
-      description: typeof r.description === 'string' ? r.description : r.id,
-      pattern: r.pattern,
-      flags,
-      group: r.group as number | undefined,
-      check: r.check as ScanCheck | undefined,
-    })
-  })
-
-  const skip_paths = Array.isArray(root.skip_paths) ? root.skip_paths.filter((p): p is string => typeof p === 'string') : []
-  const allow: ScanAllow[] = []
-  for (const entry of Array.isArray(root.allow) ? root.allow : []) {
-    if (entry === null || typeof entry !== 'object') continue
-    const a = entry as Record<string, unknown>
-    if (typeof a.rule !== 'string' || typeof a.path !== 'string') continue
-    allow.push({ rule: a.rule, path: a.path, text: a.text === undefined ? undefined : String(a.text) })
-  }
-  return { rules, skip_paths, allow }
-}
-
 /** Matches a vault path against an exact path or a `folder/**` pattern. */
 export function pathMatches(pattern: string, path: string): boolean {
   if (pattern.endsWith('/**')) {
@@ -287,13 +196,10 @@ export function isScanSkipped(rules: ScanRules, path: string): boolean {
 }
 
 /**
- * Scans one file's content. Returns one finding per rule per line, in line
- * order. The line is the one where the tested value starts. The matched text
- * is deliberately not part of a finding.
+ * Finds every match of one rule. The value is the matched secret, for a caller
+ * that has to compare it. It must never reach a message, a log, or a result.
  */
-export function scanContent(rules: ScanRules, path: string, content: string): ScanFinding[] {
-  if (isScanSkipped(rules, path)) return []
-
+export function findMatches(rule: ScanRule, content: string): { match: string; value: string; line: number }[] {
   const lineStarts: number[] = [0]
   for (let i = 0; i < content.length; i++) {
     if (content.charCodeAt(i) === 10) lineStarts.push(i + 1)
@@ -309,32 +215,44 @@ export function scanContent(rules: ScanRules, path: string, content: string): Sc
     return lo + 1
   }
 
+  const found: { match: string; value: string; line: number }[] = []
+  // The d flag records where each capture group starts, which the line
+  // number below needs.
+  const re = new RegExp(rule.pattern, rule.flags?.includes('i') ? 'dgi' : 'dg')
+  let match: RegExpExecArray | null
+  while ((match = re.exec(content)) !== null) {
+    if (match[0].length === 0) {
+      re.lastIndex++
+      continue
+    }
+    const value = rule.group !== undefined ? match[rule.group] ?? '' : match[0]
+    if (!runCheck(rule.check, value)) continue
+    // The reported line is where the tested value starts: the capture
+    // group when the rule names one, the whole match otherwise. A pattern
+    // can begin by matching the line break before the line it is about, so
+    // counting from the start of the match could report the previous line.
+    const groupStart = rule.group !== undefined ? match.indices?.[rule.group]?.[0] : undefined
+    found.push({ match: match[0], value, line: lineOf(groupStart ?? match.index) })
+  }
+  return found
+}
+
+/**
+ * Scans one file's content. Returns one finding per rule per line, in line
+ * order. The line is the one where the tested value starts. The matched text
+ * is deliberately not part of a finding.
+ */
+export function scanContent(rules: ScanRules, path: string, content: string): ScanFinding[] {
+  if (isScanSkipped(rules, path)) return []
+
   const findings: ScanFinding[] = []
   const seen = new Set<string>()
   for (const rule of rules.rules) {
-    // The d flag records where each capture group starts, which the line
-    // number below needs.
-    const re = new RegExp(rule.pattern, rule.flags?.includes('i') ? 'dgi' : 'dg')
-    let match: RegExpExecArray | null
-    while ((match = re.exec(content)) !== null) {
-      if (match[0].length === 0) {
-        re.lastIndex++
-        continue
-      }
-      const value = rule.group !== undefined ? match[rule.group] ?? '' : match[0]
-      if (!runCheck(rule.check, value)) continue
-
+    for (const { match, line } of findMatches(rule, content)) {
       const allowed = rules.allow.some(a =>
-        a.rule === rule.id && pathMatches(a.path, path) && (a.text === undefined || match![0].includes(a.text))
+        a.rule === rule.id && pathMatches(a.path, path) && (a.text === undefined || match.includes(a.text))
       )
       if (allowed) continue
-
-      // The reported line is where the tested value starts: the capture
-      // group when the rule names one, the whole match otherwise. A pattern
-      // can begin by matching the line break before the line it is about, so
-      // counting from the start of the match could report the previous line.
-      const groupStart = rule.group !== undefined ? match.indices?.[rule.group]?.[0] : undefined
-      const line = lineOf(groupStart ?? match.index)
       const key = `${rule.id}:${line}`
       if (seen.has(key)) continue
       seen.add(key)

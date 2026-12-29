@@ -4,10 +4,8 @@ import {
   type VaultConnection, type VaultTree,
 } from './github'
 import { checkFileName, parseSchema, validateNote, VaultSchemaError, type VaultSchema } from './schema'
-import {
-  DEFAULT_SCAN_RULES, parseScanRules, scanContent, VaultScanRulesError,
-  type ScanFinding, type ScanRules,
-} from './scan'
+import { DEFAULT_SCAN_RULES, scanContent, type ScanFinding, type ScanRules } from './scan'
+import { parseScanRules, VaultScanRulesError } from './scan-rules'
 import { getSnapshot } from './snapshot'
 import { hasWords, searchPaths, searchText, type TextSearchHit } from './text-search'
 import { findRedundantAliases, findTitleCollisions, type TitleCollision } from './titles'

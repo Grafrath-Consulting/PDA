@@ -2,6 +2,7 @@ import { SupabaseClient } from '@supabase/supabase-js'
 import { sanitizeHtml } from '@/lib/sanitize'
 import { toStorageHtml } from './content-html'
 import { embedBlock } from './embed'
+import { describeSecrets, findNewSecrets } from './secret-scan'
 
 // MCP clients send wall-clock-with-offset timestamps like "T23:59:00-05:00"
 // to express "end of day" / "no specific time". Detect that wall-clock time
@@ -21,12 +22,22 @@ function normaliseStartDate(iso: string | null | undefined): string | null | und
   return m ? `${m[1]}T00:00:00.000Z` : iso
 }
 
+// A write that adds what looks like a secret is refused until the user has
+// approved it. The message names the kind and the line, never the secret.
+function secretRefusal(content: string, known: string | null): string | null {
+  const found = findNewSecrets(content, [known])
+  if (found.length === 0) return null
+  return `Not saved. The content looks like it contains: ${describeSecrets(found).join('; ')}. ` +
+    'Leave it out and save again, or ask the user. Only if the user says to save it as it is, repeat the call with allow_secrets set to true.'
+}
+
 export interface CreateBlockInput {
   userId: string
   workspaceId: string
   content: string                // Markdown-ish text or HTML; converted and sanitized before storage
   entryType?: 'info' | 'task'
   propertyValueIds?: string[]
+  allowSecrets?: boolean         // The user approved saving what the secret check found
   // Task-only fields. Ignored unless entryType === 'task'.
   taskStatus?: 'not_started' | 'held' | 'in_progress' | 'done'
   dueDate?: string | null        // ISO 8601 timestamp
@@ -66,6 +77,10 @@ export async function createBlockFromMcp(
     .maybeSingle()
   if (!ws) return { ok: false, error: 'workspace_not_found' }
 
+  const content = sanitizeHtml(toStorageHtml(input.content))
+  const refusal = input.allowSecrets ? null : secretRefusal(content, null)
+  if (refusal) return { ok: false, error: refusal }
+
   const taskFields = entryType === 'task' ? {
     task_status: input.taskStatus ?? 'not_started',
     due_date: normaliseDueDate(input.dueDate) ?? null,
@@ -78,7 +93,7 @@ export async function createBlockFromMcp(
     .insert({
       user_id: input.userId,
       workspace_id: input.workspaceId,
-      content: sanitizeHtml(toStorageHtml(input.content)),
+      content,
       status: 'active',
       entry_type: entryType,
       via_mcp: true,
@@ -121,6 +136,7 @@ export interface UpdateBlockInput {
   userId: string
   blockId: string
   content?: string
+  allowSecrets?: boolean
   taskStatus?: 'not_started' | 'held' | 'in_progress' | 'done'
   dueDate?: string | null
   dueDateType?: 'deadline' | 'target' | null
@@ -135,7 +151,7 @@ export async function updateBlockFromMcp(
   // Verify ownership before any update.
   const { data: existing } = await svc
     .from('journal_blocks')
-    .select('id, user_id, is_scratch')
+    .select('id, user_id, is_scratch, content')
     .eq('id', input.blockId)
     .eq('user_id', input.userId)
     .is('deleted_at', null)
@@ -159,7 +175,10 @@ export async function updateBlockFromMcp(
   const patch: Record<string, unknown> = {}
   let contentChanged = false
   if (input.content !== undefined) {
-    patch.content = sanitizeHtml(toStorageHtml(input.content))
+    const content = sanitizeHtml(toStorageHtml(input.content))
+    const refusal = input.allowSecrets ? null : secretRefusal(content, existing.content)
+    if (refusal) return { ok: false, error: refusal }
+    patch.content = content
     contentChanged = true
   }
   if (input.taskStatus !== undefined) patch.task_status = input.taskStatus
