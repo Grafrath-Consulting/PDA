@@ -198,6 +198,10 @@ function registerListProperties(server: McpServer, deps: ToolDeps) {
   })
 }
 
+const ALLOW_SECRETS = z.boolean().optional().describe(
+  'Leave this out. A save that adds what looks like a password, a key, or a Social Security or card number is refused. Set it to true only after the user has said to save that content as it is.'
+)
+
 function registerCreateBlock(server: McpServer, deps: ToolDeps) {
   server.registerTool('create_block', {
     description:
@@ -211,14 +215,16 @@ function registerCreateBlock(server: McpServer, deps: ToolDeps) {
       due_date: z.string().datetime({ offset: true }).nullable().optional().describe('ISO 8601 timestamp with timezone, e.g. "2026-05-15T17:00:00-05:00". Only used when entry_type is "task".'),
       due_date_type: z.enum(['deadline', 'target']).nullable().optional().describe('"deadline" (hard) or "target" (soft). Only meaningful when due_date is set.'),
       start_date: z.string().datetime({ offset: true }).nullable().optional().describe('ISO 8601 timestamp with timezone for when the task should begin. Only used when entry_type is "task".'),
+      allow_secrets: ALLOW_SECRETS,
     },
-  }, async ({ content, workspace_id, entry_type, property_value_ids, task_status, due_date, due_date_type, start_date }) => {
+  }, async ({ content, workspace_id, entry_type, property_value_ids, task_status, due_date, due_date_type, start_date, allow_secrets }) => {
     const result = await createBlockFromMcp(deps.svc, {
       userId: deps.userId,
       workspaceId: workspace_id,
       content,
       entryType: entry_type,
       propertyValueIds: property_value_ids,
+      allowSecrets: allow_secrets,
       taskStatus: task_status,
       dueDate: due_date,
       dueDateType: due_date_type,
@@ -241,8 +247,9 @@ function registerUpdateBlock(server: McpServer, deps: ToolDeps) {
       due_date_type: z.enum(['deadline', 'target']).nullable().optional().describe('"deadline" (hard) or "target" (soft), or null to clear.'),
       start_date: z.string().datetime({ offset: true }).nullable().optional().describe('ISO 8601 timestamp with timezone, or null to clear.'),
       status: z.enum(['active', 'archived', 'complete']).optional().describe('"archived" hides the block from the active feed. "active" restores it. "complete" marks it done at the block level (separate from task_status).'),
+      allow_secrets: ALLOW_SECRETS,
     },
-  }, async ({ id, content, task_status, due_date, due_date_type, start_date, status }) => {
+  }, async ({ id, content, task_status, due_date, due_date_type, start_date, status, allow_secrets }) => {
     const result = await updateBlockFromMcp(deps.svc, {
       userId: deps.userId,
       blockId: id,
@@ -252,6 +259,7 @@ function registerUpdateBlock(server: McpServer, deps: ToolDeps) {
       dueDateType: due_date_type,
       startDate: start_date,
       status,
+      allowSecrets: allow_secrets,
     })
     if (!result.ok) return err(result.error)
     return ok({ block: projectBlock(result.block) })
@@ -441,8 +449,9 @@ function registerUpdateScratchpad(server: McpServer, deps: ToolDeps) {
       workspace_id: z.string().uuid().describe('UUID of the workspace whose scratchpad to edit, from list_workspaces.'),
       content: z.string().min(1).describe(`Text to write. ${CONTENT_FORMAT}`),
       mode: z.enum(['append', 'replace']).optional().describe('"append" (default) adds to the existing note; "replace" overwrites it.'),
+      allow_secrets: ALLOW_SECRETS,
     },
-  }, async ({ workspace_id, content, mode }) => {
+  }, async ({ workspace_id, content, mode, allow_secrets }) => {
     const { data: scratch } = await deps.svc
       .from('journal_blocks')
       .select('id, content')
@@ -465,6 +474,7 @@ function registerUpdateScratchpad(server: McpServer, deps: ToolDeps) {
       userId: deps.userId,
       blockId: scratch.id,
       content: newContent,
+      allowSecrets: allow_secrets,
     })
     if (!result.ok) return err(result.error)
     return ok({ block: projectBlock(result.block) })

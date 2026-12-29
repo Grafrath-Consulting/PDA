@@ -1,0 +1,99 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { describeSecrets, findNewSecrets, findSecrets, plainText } from '@/lib/blocks/secret-scan'
+import { createBlockFromMcp, updateBlockFromMcp } from '@/lib/blocks/save'
+
+// Every value here is made up. Tokens are joined from parts so that no secret
+// scanner mistakes this file for a leak.
+const FAKE_PASSWORD = 'Xq7#m]Tz2(w'
+const FAKE_GITHUB = 'ghp_' + 'a1B2'.repeat(9)
+
+const count = (html: string) => findSecrets(html).length
+
+test('finds a password however it is formatted', () => {
+  for (const html of [
+    `<p>Use the password: ${FAKE_PASSWORD}</p>`,
+    `<p>Use the password: <strong>${FAKE_PASSWORD}</strong></p>`,
+    `<p><strong>Password:</strong></p><p>${FAKE_PASSWORD}</p>`,
+    `<p>The password is <code>${FAKE_PASSWORD}</code></p>`,
+    `<p>pw = ${FAKE_PASSWORD}</p>`,
+    `<table><tbody><tr><td><p>Password</p></td><td><p>${FAKE_PASSWORD}</p></td></tr></tbody></table>`,
+    `<p>api key:&nbsp;${FAKE_PASSWORD}</p>`,
+  ]) assert.equal(count(html), 1, html)
+})
+
+test('finds recovery keys and known token formats', () => {
+  assert.equal(count('<p>Example emergency recovery key (put into KeePass): <strong>0ABCDEFGH1JKLMNP2QRS</strong></p>'), 1)
+  assert.equal(count('<p>Backup codes: 1234-abcd-5678</p>'), 1)
+  assert.equal(count(`<p>token ${FAKE_GITHUB}</p>`), 1)
+  assert.equal(count('<p>SSN 219-09-9999</p>'), 1)
+  assert.equal(count('<p>card 4111 1111 1111 1111</p>'), 1)
+})
+
+test('leaves ordinary notes alone', () => {
+  for (const html of [
+    '<p>Reset the password with Dana on 5/12.</p>',
+    '<p>The password is in KeePass.</p>',
+    '<p>Password: see the vault</p>',
+    '<p>The secret is consistency.</p>',
+    '<p>password: &lt;your-password-1&gt;</p>',
+    '<p>Call 855-938-2723 about ticket 20261224.</p>',
+    '<p>Set DB_PASSWORD in the .env file</p>',
+    '<p>&lt;&lt;VLSMOTHR&gt;&gt; DHDDTI\'&lt;DU86733I</p>',
+  ]) assert.equal(count(html), 0, html)
+})
+
+test('a finding describes the secret without showing it', () => {
+  const found = findSecrets(`<p>Notes</p><p>password: ${FAKE_PASSWORD}</p>`)
+  const words = describeSecrets(found).join()
+  assert.match(words, /line 2/)
+  assert.ok(!words.includes(FAKE_PASSWORD))
+})
+
+test('only a secret that is new to the card counts', () => {
+  const old = `<p>password: ${FAKE_PASSWORD}</p>`
+  assert.equal(findNewSecrets(`<p>An edit</p>${old}`, [old]).length, 0)
+  assert.equal(findNewSecrets(`${old}<p>${FAKE_GITHUB}</p>`, [old]).length, 1)
+  assert.equal(findNewSecrets(old, [null, undefined, '']).length, 1)
+})
+
+test('reads tables and entities as text', () => {
+  assert.equal(plainText('<tr><td><p>a</p></td><td><p>b &amp; c</p></td></tr>'), 'a\tb & c\t\n')
+})
+
+// ---- The MCP save path, against a stand-in for the database ----
+
+function fakeDb(existing: Record<string, unknown> | null) {
+  const writes: Record<string, unknown>[] = []
+  const from = (table: string) => {
+    let written: Record<string, unknown> | null = null
+    const query: Record<string, unknown> = {}
+    for (const name of ['select', 'eq', 'is', 'in', 'delete']) query[name] = () => query
+    for (const name of ['insert', 'update']) query[name] = (row: Record<string, unknown>) => { written = row; writes.push(row); return query }
+    query.maybeSingle = async () => ({ data: table === 'workspaces' ? { id: 'w' } : existing })
+    query.single = async () => ({ data: { id: 'b', ...written }, error: null })
+    return query
+  }
+  return { svc: { from } as unknown as Parameters<typeof createBlockFromMcp>[0], writes }
+}
+
+test('an assistant cannot save a new secret without approval', async () => {
+  const { svc, writes } = fakeDb(null)
+  const input = { userId: 'u', workspaceId: 'w', content: `Login\n\nPassword: **${FAKE_PASSWORD}**` }
+  const refused = await createBlockFromMcp(svc, input)
+  assert.equal(refused.ok, false)
+  assert.ok(!JSON.stringify(refused).includes(FAKE_PASSWORD))
+  assert.match(JSON.stringify(refused), /allow_secrets/)
+  assert.equal(writes.length, 0)
+  assert.equal((await createBlockFromMcp(svc, { ...input, allowSecrets: true })).ok, true)
+  assert.equal(writes.length, 1)
+})
+
+test('an assistant can edit a card that already holds a secret, but not add one', async () => {
+  const stored = `<p>Password: <strong>${FAKE_PASSWORD}</strong></p>`
+  const { svc, writes } = fakeDb({ id: 'b', user_id: 'u', is_scratch: false, content: stored })
+  assert.equal((await updateBlockFromMcp(svc, { userId: 'u', blockId: 'b', content: `Password: **${FAKE_PASSWORD}**\n\nMore` })).ok, true)
+  assert.equal((await updateBlockFromMcp(svc, { userId: 'u', blockId: 'b', content: `Key ${FAKE_GITHUB}` })).ok, false)
+  assert.equal((await updateBlockFromMcp(svc, { userId: 'u', blockId: 'b', status: 'archived' })).ok, true)
+  assert.equal(writes.length, 2)
+})

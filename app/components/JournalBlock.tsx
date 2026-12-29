@@ -12,6 +12,8 @@ import { useWorkspace } from '@/context/WorkspaceContext'
 import { useActionHistory } from '@/context/ActionHistoryContext'
 import { blockTitle } from '@/lib/block-title'
 import { htmlToPlainText } from '@/lib/blocks/content-html'
+import { describeSecrets, findNewSecrets, type CardSecret } from '@/lib/blocks/secret-scan'
+import { SecretPrompt, SecretWarning } from './SecretWarning'
 import { useDateFormat } from '@/context/DateFormatContext'
 import {
   formatTimestamp, formatDatePart, zonedParts, zonedDateStr, zonedToUtcIso,
@@ -652,6 +654,25 @@ export function JournalBlock(props: Props) {
     return () => document.removeEventListener('keydown', onKey, true)
   }, [filterPromptOpen])
 
+  // Secret check: text that looks like a password or a key is not written
+  // anywhere, drafts included, until the user approves it. Background saves
+  // pause and show secretWarning; a save the user started opens the prompt.
+  const [secretWarning, setSecretWarning] = useState<string[] | null>(null)
+  const [secretPrompt, setSecretPrompt] = useState<string[] | null>(null)
+  const secretPromptResolveRef = useRef<((save: boolean) => void) | null>(null)
+  const secretPromptRef = useRef<Promise<boolean> | null>(null)
+  const approvedSecretsRef = useRef<Set<string>>(new Set())  // memory only
+  // One stable function per card, so a card can tell whether it is the one registered
+  const deactivateSelfRef = useRef(() => { saveExistingBlock() })
+  // After "Keep editing", put the cursor back once the prompt is off the page,
+  // because removing it drops the focus.
+  const refocusAfterPromptRef = useRef(false)
+  useEffect(() => {
+    if (secretPrompt || !refocusAfterPromptRef.current) return
+    refocusAfterPromptRef.current = false
+    getEditor()?.focus()
+  }, [secretPrompt])
+
   const editorRef = useRef<TipTapEditorHandle>(null)
   // Fallback handle from onReady callback — next/dynamic doesn't always forward refs
   const editorHandleRef = useRef<TipTapEditorHandle | null>(null)
@@ -953,7 +974,7 @@ export function JournalBlock(props: Props) {
       }
     }
     // Register this block's deactivation so the *next* activated block can call it
-    deactivatePreviousBlock = () => saveExistingBlock()
+    deactivatePreviousBlock = deactivateSelfRef.current
     const x = e.clientX, y = e.clientY
     const target = e.target as HTMLElement
     const tiptapEl = cardRef.current?.querySelector('.tiptap-wrapper')
@@ -1116,7 +1137,7 @@ export function JournalBlock(props: Props) {
       } else {
         captureEditBaseline()
         setFocused(true)
-        deactivatePreviousBlock = () => saveExistingBlock()
+        deactivatePreviousBlock = deactivateSelfRef.current
         // Double rAF: first for React re-render with editable=true,
         // second for TipTap's useLayoutEffect to call editor.setEditable(true)
         requestAnimationFrame(() => requestAnimationFrame(() => {
@@ -1134,7 +1155,7 @@ export function JournalBlock(props: Props) {
   async function handleToolbarAction(action: SelectionAction) {
     const p = propsRef.current as ExistingBlockProps
     if (!p.block) return
-    await flushEdits()
+    if (!(await flushEdits())) return
     const content = liveHTMLRef.current || toEditorHTML(p.block.content)
     const fullText = htmlToText(content)
     await executeAction(action, fullText)
@@ -1329,27 +1350,92 @@ export function JournalBlock(props: Props) {
   const propsRef = useRef(props)
   propsRef.current = props
 
+  // Secrets in the editor that the stored card does not have and the user has
+  // not approved.
+  function unapprovedSecrets(): CardSecret[] {
+    const stored = propsRef.current.block
+    return findNewSecrets(liveHTMLRef.current, [stored?.content, stored?.draft_content])
+      .filter(secret => !approvedSecretsRef.current.has(secret.key))
+  }
+
+  // For background saves: true when the save must not happen yet.
+  function pausedForSecrets(): boolean {
+    const found = unapprovedSecrets()
+    setSecretWarning(found.length > 0 ? describeSecrets(found) : null)
+    return found.length > 0
+  }
+
+  // For saves the user started: asks when there is something to ask about.
+  // Resolves to false when the user chose to keep editing. A second save that
+  // starts while the prompt is open waits for the same answer. Answers at once,
+  // without a promise, when there is nothing to ask, so an ordinary save still
+  // runs in the same tick as the event that caused it.
+  function clearedToSave(): true | Promise<boolean> {
+    if (secretPromptRef.current) return secretPromptRef.current
+    const found = unapprovedSecrets()
+    if (found.length === 0) { setSecretWarning(null); return true }
+    clearAutosaveTimer()
+    clearDraftTimer()
+    clearCommitTimer()
+    setSecretPrompt(describeSecrets(found))
+    const answer = new Promise<boolean>(resolve => { secretPromptResolveRef.current = resolve }).then(save => {
+      secretPromptRef.current = null
+      secretPromptResolveRef.current = null
+      setSecretPrompt(null)
+      if (save) {
+        found.forEach(secret => approvedSecretsRef.current.add(secret.key))
+        setSecretWarning(null)
+        return true
+      }
+      setSecretWarning(describeSecrets(found))
+      // The click that led here may have opened another card. Close that one.
+      if (deactivatePreviousBlock !== deactivateSelfRef.current) deactivatePreviousBlock?.()
+      deactivatePreviousBlock = isNewEntry ? null : deactivateSelfRef.current
+      setFocused(true)
+      refocusAfterPromptRef.current = true
+      return false
+    })
+    secretPromptRef.current = answer
+    return answer
+  }
+  // The save callbacks are memoized once, so they reach these through a ref.
+  const secretGateRef = useRef({ pausedForSecrets, clearedToSave })
+  secretGateRef.current = { pausedForSecrets, clearedToSave }
+
+  function approveSecrets() {
+    unapprovedSecrets().forEach(secret => approvedSecretsRef.current.add(secret.key))
+    setSecretWarning(null)
+    if (isNewEntry) autosaveRef.current()
+    else saveExistingBlock({ keepFocus: true })
+  }
+
   // Flush pending editor content to DB without creating a block_version.
   // Called before dot-menu actions so they operate on current content.
-  async function flushEdits() {
-    if (!focusedRef.current || savingRef.current) return
+  // Returns false when the action should stop, because the user chose to keep
+  // editing instead of saving a secret.
+  async function flushEdits(): Promise<boolean> {
+    if (!focusedRef.current || savingRef.current) return true
     const p = propsRef.current
-    if (!('block' in p) || !p.block) return
+    if (!('block' in p) || !p.block) return true
+    if (liveHTMLRef.current === lastSavedHTMLRef.current) return true
+    if (!(await clearedToSave())) return false
     const html = liveHTMLRef.current
-    if (html === lastSavedHTMLRef.current) return
     const supabase = createClient()
     const { error } = await supabase
       .from('journal_blocks')
       .update({ content: html })
       .eq('id', p.block.id)
     // On failure keep lastSavedHTMLRef stale so a later save retries the content
-    if (error) { console.error(error); return }
+    if (error) { console.error(error); return true }
     lastSavedHTMLRef.current = html
+    return true
   }
 
   // ── Save: new entry → INSERT, existing → UPDATE + block_version ─────
   const pendingSaveRef = useRef(false)
   const saveNewEntry = useCallback(async (opts?: { pinned?: boolean }) => {
+    const cleared = secretGateRef.current.clearedToSave()
+    if (cleared !== true && !(await cleared)) return null
     if (savingRef.current) {
       // An autosave is in flight — queue the full save for when it completes
       pendingSaveRef.current = true
@@ -1489,6 +1575,7 @@ export function JournalBlock(props: Props) {
 
     liveHTMLRef.current = ''
     liveTextRef.current = ''
+    approvedSecretsRef.current = new Set()
     setPendingPropertyIds(new Set())
     setPendingFiles([])
     setPendingEntryType('info'); setPendingTaskStatus('not_started'); setPendingOwnerId(null); setPendingDueDate(null); setPendingDueDateType(null); setPendingStartDate(null)
@@ -1509,6 +1596,13 @@ export function JournalBlock(props: Props) {
   const saveExistingBlock = useCallback(async (opts?: { keepFocus?: boolean }) => {
     const p = propsRef.current as ExistingBlockProps
     if (!p.block) return
+
+    if (opts?.keepFocus) {
+      if (secretGateRef.current.pausedForSecrets()) return
+    } else {
+      const cleared = secretGateRef.current.clearedToSave()
+      if (cleared !== true && !(await cleared)) return
+    }
 
     clearAutosaveTimer()
     clearDraftTimer()
@@ -1650,10 +1744,11 @@ export function JournalBlock(props: Props) {
 
   // New-entry autosave: inserts/updates the block content directly
   autosaveRef.current = async () => {
-    if (savingRef.current) return
+    if (savingRef.current || secretPromptRef.current) return
     const html = liveHTMLRef.current
     const text = liveTextRef.current.trim()
     if (!text) return
+    if (pausedForSecrets()) return
     savingRef.current = true
     try {
       const supabase = createClient()
@@ -1703,6 +1798,7 @@ export function JournalBlock(props: Props) {
     const html = liveHTMLRef.current
     if (html === lastSavedHTMLRef.current) return
     if (html === lastDraftHTMLRef.current) return
+    if (pausedForSecrets()) return
     const supabase = createClient()
     await supabase.from('journal_blocks').update({ draft_content: html }).eq('id', blockId)
     lastDraftHTMLRef.current = html
@@ -1727,7 +1823,8 @@ export function JournalBlock(props: Props) {
       const html = liveHTMLRef.current
       if (html === lastSavedHTMLRef.current) return
       const token = accessTokenRef.current
-      if (token) {
+      // An unapproved secret is not sent, but the browser still warns below.
+      if (token && !secretGateRef.current.pausedForSecrets()) {
         const url = `${process.env.NEXT_PUBLIC_SUPABASE_URL}/rest/v1/journal_blocks?id=eq.${blockId}`
         fetch(url, {
           method: 'PATCH',
@@ -1752,6 +1849,8 @@ export function JournalBlock(props: Props) {
   // autosave may already have created, so no ghost entry survives a reload.
   function discardNewEntry() {
     newEntryDiscardedRef.current = true
+    approvedSecretsRef.current = new Set()
+    setSecretWarning(null)
     liveHTMLRef.current = ''
     liveTextRef.current = ''
     clearAutosaveTimer()
@@ -1773,6 +1872,8 @@ export function JournalBlock(props: Props) {
     liveTextRef.current = text
     const ml = isMultiLineHtml(html)
     setIsMultiLine(prev => (prev !== ml ? ml : prev))
+    // Take the warning down as soon as the secret is gone
+    if (secretWarning) pausedForSecrets()
     const trimmed = text.trim()
     if (isNewEntry) {
       if (trimmed && !focused) setFocused(true)
@@ -1844,6 +1945,7 @@ export function JournalBlock(props: Props) {
     if (hasUnsavedChanges && !window.confirm('Discard unsaved changes?')) {
       return
     }
+    setSecretWarning(null)
     const revertTo = lastSavedHTMLRef.current
     editorRef.current?.setContent(revertTo)
     liveHTMLRef.current = revertTo
@@ -1949,6 +2051,8 @@ export function JournalBlock(props: Props) {
     if (propertyEditorOpenRef.current) return
     // If the property filter prompt is open (portaled to body), stay active
     if (filterPromptResolveRef.current) return
+    // The same for the secret prompt
+    if (secretPromptRef.current) return
     // If focus moved to an emoji picker (portaled to body, possibly in shadow DOM), stay active
     const related = e.relatedTarget as HTMLElement | null
     if (related?.closest?.('em-emoji-picker') || related?.tagName === 'EM-EMOJI-PICKER') return
@@ -2048,7 +2152,9 @@ export function JournalBlock(props: Props) {
   async function deleteBlock() {
     const p = propsRef.current as ExistingBlockProps
     if (!p.block) return
-    await flushEdits()
+    // The card is going away, so there is no need to ask about a secret in it
+    if (unapprovedSecrets().length === 0) await flushEdits()
+    setSecretWarning(null)
     deactivate()
     const supabase = createClient()
     const deletedAt = new Date().toISOString()
@@ -2062,7 +2168,7 @@ export function JournalBlock(props: Props) {
   async function archiveBlock() {
     const p = propsRef.current as ExistingBlockProps
     if (!p.block) return
-    await flushEdits()
+    if (!(await flushEdits())) return
     deactivate()
     const supabase = createClient()
     const archivedAt = new Date().toISOString()
@@ -3083,6 +3189,10 @@ export function JournalBlock(props: Props) {
           )}
         </div>
       ) : null}
+
+      {/* ── SECRET CHECK ── */}
+      {secretWarning && <SecretWarning findings={secretWarning} onSave={approveSecrets} />}
+      {secretPrompt && <SecretPrompt findings={secretPrompt} onAnswer={(save) => secretPromptResolveRef.current?.(save)} />}
 
       {/* ── ERROR MESSAGE ── */}
       {errorMessage && (

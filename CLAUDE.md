@@ -97,13 +97,20 @@ Emitted HTML stays inside the TipTap schema — table cells and list items wrap 
 
 The format is documented to callers in two places, both in `lib/mcp/server.ts` and both needing to change together with the parser: `INSTRUCTIONS` (passed as MCP server instructions, which clients surface before any tool call) and `CONTENT_FORMAT` (the per-field description, for clients that show tool schemas but not instructions).
 
+### Secret check on cards
+
+`lib/blocks/secret-scan.ts` looks for passwords, keys, Social Security numbers, and card numbers in a card before it is saved. It uses `DEFAULT_SCAN_RULES` from `lib/vault/scan.ts` and adds rules for looser notes, such as "pw: ...", a recovery key, or a label and its value in adjacent table cells. Card-only rules belong in this file, because the defaults mirror the reference vault. It scans the card's words without formatting, so a bold password is found too. Only a secret that is new to the card counts.
+
+- **In the editor** (`JournalBlock.tsx`), autosaves and drafts pause and the card shows a warning, while leaving the card opens a prompt. The user can always choose "Save anyway". Any new code that writes typed text must go through `pausedForSecrets()` for a background save or `clearedToSave()` for one the user started.
+- **Over MCP** (`save.ts`), `create_block`, `update_block`, and `update_scratchpad` refuse the save and name the kind and the line. The `allow_secrets` argument overrides the refusal and is meant for use only after the user says yes.
+
 ### Vault Tools
 
 A vault is a GitHub repository of Markdown notes (an Obsidian vault, for example) that a user connects in Settings, Vault Connection. It is separate from the journal. `lib/mcp/vault-tools.ts` registers four more MCP tools: `vault_list`, `vault_read`, `vault_write`, and `vault_search`. The logic lives in `lib/vault/`:
 
 - `config.ts` reads and writes the `user_vault_config` row. The GitHub token is encrypted with the same scheme as the Anthropic key.
 - `github.ts` is a small REST client: the full tree in one call, read a file, create or update a file as one commit, the newest commit on the branch, and the whole repository as an archive.
-- `frontmatter.ts`, `schema.ts`, `scan.ts`, and `titles.ts` are pure functions with no network access: parse a note, validate it against a schema, scan it for credentials and consumer data, and check title uniqueness.
+- `frontmatter.ts`, `schema.ts`, `scan.ts`, `scan-rules.ts`, and `titles.ts` are pure functions with no network access: parse a note, validate it against a schema, scan it for credentials and consumer data, and check title uniqueness.
 - `tar.ts`, `snapshot.ts`, and `text-search.ts` are the search: read the archive, hold the notes in memory for a short time, and rank them.
 - `service.ts` combines them into the four operations.
 
@@ -170,6 +177,6 @@ All tables use RLS (row-level security) scoped to `auth.uid()` — but RLS does 
 - The `status` column on `journal_blocks` has a check constraint: `active`, `archived`, `complete`, `deleted`
 - Decrypted API keys must never appear in client responses or client components
 - The same holds for a decrypted vault token: it stays in server code, and it must never appear in a response, a tool result, an error message, or a log line
-- A vault scan finding must never include the text it matched
+- A vault or card scan finding must never include the text it matched in anything shown, returned, or logged
 - Embedding failures must never break the block save flow (fire-and-forget with `.catch(() => {})`)
 - `position: fixed` elements inside `overflow: hidden` containers may need `createPortal` to `document.body` to escape stacking contexts (see emoji picker pattern)
