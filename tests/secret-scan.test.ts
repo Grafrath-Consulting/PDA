@@ -96,6 +96,11 @@ test('finds a secret in a link address with encoded characters', () => {
   const link = (value: string, page: number) => `<p><a href="https://example.test/?access_token=${value}&amp;page=${page}">here</a></p>`
   assert.equal(findNewSecrets(link(token, 2), [link(token, 1)]).length, 0)
   assert.equal(findNewSecrets(link(token + '5', 1), [link(token, 1)]).length, 1)
+  for (const mark of ['%23', '%26', '%3F', '%3B']) {
+    assert.equal(findNewSecrets(link(`${token}${mark}new`, 1), [link(`${token}${mark}old`, 1)]).length, 1, mark)
+    const nested = (end: string) => `<a href="https://example.test/?go=${encodeURIComponent(`https://example.test/?access_token=${token}${mark}${end}&page=1`)}">x</a>`
+    assert.equal(findNewSecrets(nested('new'), [nested('old')]).length, 1, mark)
+  }
 
   for (const href of [
     `https://example.test/login?redirect_uri=${back}&amp;page=2`,

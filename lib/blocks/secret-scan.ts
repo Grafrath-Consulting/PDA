@@ -90,11 +90,16 @@ function decodePercent(text: string): string {
   })
 }
 
+// A parameter whose value is another address. No value that starts this way
+// passes the secret_value check, so splitting one never cuts a secret short.
+const HOLDS_ADDRESS = /^(?:[^=]*=)?(?:http|[/%]|[a-z][a-z0-9+.-]*:\/\/)/i
+
 /**
  * The secrets in one web address. Each parameter is read by itself, because
  * the rules take a value to run on until the next space, and one that ran into
  * a "://" later in the address would be dismissed as a web address. An address
- * may hold another one, encoded, so a decoded parameter is read the same way.
+ * may hold another one, encoded, and that one is read the same way. Any other
+ * decoded value stays whole, because an encoded "#" or "&" is part of it.
  */
 function findInAddress(address: string, depth = 0): { rule: ScanRule; value: string }[] {
   const found: { rule: ScanRule; value: string }[] = []
@@ -102,16 +107,17 @@ function findInAddress(address: string, depth = 0): { rule: ScanRule; value: str
   const decoded = decodePercent(address)
   if (parts.length > 1) {
     for (const part of parts) found.push(...findInAddress(part, depth))
-  } else if (decoded !== address && depth < 3) {
+  } else if (decoded !== address && depth < 3 && HOLDS_ADDRESS.test(decoded)) {
     found.push(...findInAddress(decoded, depth + 1))
   }
 
   // The whole address is read too, for a password that has one of those
   // characters in it. A match that only adds the next parameter to a value
-  // already found is not another secret.
+  // already found is not another secret, whether or not it is still encoded.
   const inParts = found.map(f => f.value)
   const add = (rule: ScanRule, value: string) => {
-    if (inParts.some(p => value === p || (value.startsWith(p) && /[&?#;]/.test(value[p.length])))) return
+    const plain = decodePercent(value)
+    if (inParts.some(p => [value, plain].some(v => v === p || (v.startsWith(p) && /[&?#;]/.test(v[p.length]))))) return
     if (!found.some(f => f.value === value)) found.push({ rule, value })
   }
   for (const rule of LINK_RULES) {
