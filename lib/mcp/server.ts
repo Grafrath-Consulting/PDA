@@ -3,6 +3,7 @@ import { z } from 'zod'
 import { getServiceClient } from './auth'
 import { err, ok, type ToolDeps } from './tool-result'
 import { afterCursorFilter, decodeCursor, takePage } from './block-cursor'
+import { listAttachments, registerAttachmentTools } from './attachment-tools'
 import { registerVaultTools } from './vault-tools'
 import { createBlockFromMcp, updateBlockFromMcp } from '@/lib/blocks/save'
 import { toStorageHtml, htmlToPlainText as htmlToText } from '@/lib/blocks/content-html'
@@ -60,6 +61,12 @@ function projectTags(entryProperties: unknown) {
   })
 }
 
+// The embedded select that counts a block's files. An embedded table needs its
+// own user filter: every query that uses this must also call
+// .eq('attachments.user_id', userId).
+const ATTACHMENTS_SELECT = 'attachments(id)'
+const countAttachments = (attachments: unknown) => (Array.isArray(attachments) ? attachments.length : 0)
+
 // Shared across every tool that accepts a block body, so clients get one
 // consistent account of the format even if they surface tool descriptions but
 // not the server instructions below. See lib/blocks/content-html.ts.
@@ -80,6 +87,9 @@ const INSTRUCTIONS = [
   'Call list_workspaces first and ask which workspace to use before creating anything.',
   'To find entries about a subject, use search_blocks. To read the journal in bulk or',
   'to see what changed since a point in time, page through list_blocks.',
+  'An entry can have files attached. When attachment_count is above zero, get_block',
+  'lists the files, and get_attachment reads one. add_attachment and delete_attachment',
+  'change them.',
   '',
   // Kept near the top on purpose: some clients truncate long instructions, and
   // the formatting reference below is the part that can be cut safely.
@@ -269,7 +279,7 @@ function registerUpdateBlock(server: McpServer, deps: ToolDeps) {
 function registerSearchBlocks(server: McpServer, deps: ToolDeps) {
   server.registerTool('search_blocks', {
     description:
-      'Search the user\'s journal entries. Use mode="semantic" (default) for conceptual matches across topic/meaning. Use mode="text" for literal substring matches. Returns ranked blocks with snippets.',
+      'Search the user\'s journal entries. Use mode="semantic" (default) for conceptual matches across topic/meaning. Use mode="text" for literal substring matches. Returns ranked blocks with snippets. The search does not look inside attached files; attachment_count says how many an entry has, and get_block lists them.',
     inputSchema: {
       query: z.string().min(1).describe('What to search for.'),
       mode: z.enum(['semantic', 'text']).optional().describe('"semantic" (default) or "text".'),
@@ -294,9 +304,10 @@ function registerSearchBlocks(server: McpServer, deps: ToolDeps) {
 
       let blockQuery = deps.svc
         .from('journal_blocks')
-        .select('id, content, entry_type, status, workspace_id, created_at')
+        .select(`id, content, entry_type, status, workspace_id, created_at, ${ATTACHMENTS_SELECT}`)
         .in('id', matches.map(m => m.block_id))
         .eq('user_id', deps.userId)
+        .eq('attachments.user_id', deps.userId)
         .eq('is_scratch', false)
         .is('deleted_at', null)
       if (workspace_id) blockQuery = blockQuery.eq('workspace_id', workspace_id)
@@ -314,6 +325,7 @@ function registerSearchBlocks(server: McpServer, deps: ToolDeps) {
             entry_type: b.entry_type,
             status: b.status,
             created_at: b.created_at,
+            attachment_count: countAttachments(b.attachments),
             text: htmlToText(b.content),
             matched_chunk: chunk_text,
             similarity: Number(similarity.toFixed(3)),
@@ -326,8 +338,9 @@ function registerSearchBlocks(server: McpServer, deps: ToolDeps) {
     // text mode — case-insensitive substring on content (HTML)
     let q = deps.svc
       .from('journal_blocks')
-      .select('id, content, entry_type, status, workspace_id, created_at')
+      .select(`id, content, entry_type, status, workspace_id, created_at, ${ATTACHMENTS_SELECT}`)
       .eq('user_id', deps.userId)
+      .eq('attachments.user_id', deps.userId)
       .eq('is_scratch', false)
       .is('deleted_at', null)
       .ilike('content', `%${query}%`)
@@ -344,6 +357,7 @@ function registerSearchBlocks(server: McpServer, deps: ToolDeps) {
       entry_type: b.entry_type,
       status: b.status,
       created_at: b.created_at,
+      attachment_count: countAttachments(b.attachments),
       text: htmlToText(b.content),
     }))
     return ok({ results })
@@ -353,7 +367,7 @@ function registerSearchBlocks(server: McpServer, deps: ToolDeps) {
 function registerGetBlock(server: McpServer, deps: ToolDeps) {
   server.registerTool('get_block', {
     description:
-      'Fetch a single journal entry by ID, including its tags. Use this after search_blocks when you want full context on a specific result.',
+      'Fetch a single journal entry by ID, including its tags and a list of its attached files (id, file_name, size in bytes, mime_type). Read a file with get_attachment. Use this after search_blocks when you want full context on a specific result.',
     inputSchema: {
       id: z.string().uuid().describe('Block UUID, from search_blocks or create_block.'),
     },
@@ -368,6 +382,9 @@ function registerGetBlock(server: McpServer, deps: ToolDeps) {
     if (error) return err(error.message)
     if (!block) return err('block_not_found')
 
+    const files = await listAttachments(deps, block.id)
+    if (files.error) return err(files.error.message)
+
     return ok({
       block: {
         id: block.id,
@@ -380,6 +397,7 @@ function registerGetBlock(server: McpServer, deps: ToolDeps) {
         created_at: block.created_at,
         text: htmlToText(block.content),
         properties: projectTags(block.entry_properties),
+        attachments: files.attachments,
       },
     })
   })
@@ -391,7 +409,7 @@ const LIST_BLOCKS_MAX_LIMIT = 200
 function registerListBlocks(server: McpServer, deps: ToolDeps) {
   server.registerTool('list_blocks', {
     description:
-      'List the user\'s journal entries in the order they last changed, oldest change first, with their tags. Use this to read the journal in bulk or to find what changed since a point in time; use search_blocks to find entries about a subject. Archived and complete entries are included, so a status change is visible. Deleted entries and the workspace scratchpad cards are left out. Results are paged: when next_cursor is not null, call again with it as cursor (and the same other arguments) to get the next page. To pick up later changes, pass the updated_at of the last entry you received as updated_since; that entry is returned again, because the comparison includes the instant itself. An entry\'s updated_at moves on any change to the entry itself, but adding or removing a tag alone does not move it.',
+      'List the user\'s journal entries in the order they last changed, oldest change first, with their tags. Use this to read the journal in bulk or to find what changed since a point in time; use search_blocks to find entries about a subject. Archived and complete entries are included, so a status change is visible. Deleted entries and the workspace scratchpad cards are left out. Results are paged: when next_cursor is not null, call again with it as cursor (and the same other arguments) to get the next page. To pick up later changes, pass the updated_at of the last entry you received as updated_since; that entry is returned again, because the comparison includes the instant itself. An entry\'s updated_at moves on any change to the entry itself, but adding or removing a tag or an attached file alone does not move it. attachment_count says how many files an entry has; get_block lists them.',
     inputSchema: {
       updated_since: z.string().datetime({ offset: true }).optional().describe('Only entries last changed at or after this ISO 8601 timestamp with timezone, e.g. "2026-05-15T17:00:00Z". Pass an updated_at value back exactly as it was returned.'),
       workspace_id: z.string().uuid().optional().describe('Optional workspace filter, from list_workspaces.'),
@@ -403,8 +421,9 @@ function registerListBlocks(server: McpServer, deps: ToolDeps) {
 
     let q = deps.svc
       .from('journal_blocks')
-      .select(`id, content, entry_type, status, workspace_id, created_at, updated_at, task_status, due_date, ${TAGS_SELECT}`)
+      .select(`id, content, entry_type, status, workspace_id, created_at, updated_at, task_status, due_date, ${TAGS_SELECT}, ${ATTACHMENTS_SELECT}`)
       .eq('user_id', deps.userId)
+      .eq('attachments.user_id', deps.userId)
       .eq('is_scratch', false)
       .is('deleted_at', null)
       // The id breaks ties between rows changed in the same instant, which
@@ -434,6 +453,7 @@ function registerListBlocks(server: McpServer, deps: ToolDeps) {
       due_date: b.due_date,
       created_at: b.created_at,
       updated_at: b.updated_at,
+      attachment_count: countAttachments(b.attachments),
       text: htmlToText(b.content),
       properties: projectTags(b.entry_properties),
     }))
@@ -495,6 +515,7 @@ export function buildMcpServer(userId: string): McpServer {
   registerGetBlock(server, deps)
   registerListBlocks(server, deps)
   registerUpdateScratchpad(server, deps)
+  registerAttachmentTools(server, deps)
   registerVaultTools(server, deps)
   return server
 }
