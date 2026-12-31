@@ -78,6 +78,37 @@ test('finds a secret in the address behind a link', () => {
   assert.equal(count(`<p><img src="data:image/png;base64,${FAKE_GITHUB}"></p>`), 0)
 })
 
+test('finds a secret in a link address with encoded characters', () => {
+  const token = 'Xq7mTz2wPp41'
+  const back = encodeURIComponent('https://example.test/back?a=1')
+  for (const href of [
+    `https://example.test/?access_token=${token}&amp;redirect_uri=${back}`,
+    `https://example.test/?redirect_uri=${back}&amp;access_token=${token}`,
+    `https://example.test/#access_token=${token};next=${back}`,
+    `https://example.test/?go=${encodeURIComponent(`https://example.test/?access_token=${token}&redirect_uri=${back}`)}`,
+    `https://example.test/?access_token=${token}&amp;bad=%zz&amp;redirect_uri=${back}`,
+    'https://sam:Zz9%2Fmade-up@example.test/',
+    'https://sam:Zz9%3Amade%21up@example.test/',
+    `https://example.test/?password=${encodeURIComponent(FAKE_PASSWORD)}&amp;next=${back}`,
+  ]) assert.equal(count(`<p><a href="${href}">here</a></p>`), 1, href)
+
+  // Another parameter may change without a new warning, but the secret may not.
+  const link = (value: string, page: number) => `<p><a href="https://example.test/?access_token=${value}&amp;page=${page}">here</a></p>`
+  assert.equal(findNewSecrets(link(token, 2), [link(token, 1)]).length, 0)
+  assert.equal(findNewSecrets(link(token + '5', 1), [link(token, 1)]).length, 1)
+
+  for (const href of [
+    `https://example.test/login?redirect_uri=${back}&amp;page=2`,
+    `https://example.test/reset-password?id=20261224&amp;next=${back}`,
+    'https://example.test/search?q=100%25&amp;tab=api_key#section-12',
+  ]) assert.equal(count(`<p><a href="${href}">here</a></p>`), 0, href)
+
+  // A long or oddly encoded address must not slow the editor down.
+  const start = Date.now()
+  count(`<p><a href="https://example.test/?${'a=%2525263D&amp;'.repeat(3000)}">here</a></p>`)
+  assert.ok(Date.now() - start < 2000)
+})
+
 test('tells one private key from another', () => {
   const pem = (body: string, end = true) =>
     ['-----BEGIN ' + 'PRIVATE KEY-----', body.repeat(12), body.repeat(8), ...(end ? ['-----END ' + 'PRIVATE KEY-----'] : [])].map(l => `<p>${l}</p>`).join('')
