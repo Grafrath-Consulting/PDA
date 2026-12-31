@@ -79,11 +79,56 @@ function linkTargets(html: string): { target: string; line: number }[] {
   for (const m of Array.from(html.matchAll(/<[a-z][^>]*?\s(?:href|src)\s*=\s*(?:"([^"]*)"|'([^']*)')/gi))) {
     const raw = decodeEntities(m[1] ?? m[2] ?? '')
     if (/^data:/i.test(raw)) continue // an embedded picture
-    let target = raw
-    try { target = decodeURIComponent(raw) } catch { /* not valid encoding, so read it as it is */ }
-    targets.push({ target, line: plainText(html.slice(0, m.index)).split('\n').length })
+    targets.push({ target: raw, line: plainText(html.slice(0, m.index)).split('\n').length })
   }
   return targets
+}
+
+function decodePercent(text: string): string {
+  return text.replace(/(?:%[0-9a-f]{2})+/gi, run => {
+    try { return decodeURIComponent(run) } catch { return run }
+  })
+}
+
+// A parameter whose value is another address. No value that starts this way
+// passes the secret_value check, so splitting one never cuts a secret short.
+const HOLDS_ADDRESS = /^(?:[^=]*=)?(?:http|[/%]|[a-z][a-z0-9+.-]*:\/\/)/i
+
+/**
+ * The secrets in one web address. Each parameter is read by itself, because
+ * the rules take a value to run on until the next space, and one that ran into
+ * a "://" later in the address would be dismissed as a web address. An address
+ * may hold another one, encoded, and that one is read the same way. Any other
+ * decoded value stays whole, because an encoded "#" or "&" is part of it.
+ */
+function findInAddress(address: string, depth = 0): { rule: ScanRule; value: string }[] {
+  const found: { rule: ScanRule; value: string }[] = []
+  const parts = address.split(/[&?#;]/)
+  const decoded = decodePercent(address)
+  if (parts.length > 1) {
+    for (const part of parts) found.push(...findInAddress(part, depth))
+  } else if (decoded !== address && depth < 3 && HOLDS_ADDRESS.test(decoded)) {
+    found.push(...findInAddress(decoded, depth + 1))
+  }
+
+  // The whole address is read too, for a password that has one of those
+  // characters in it. A match that only adds the next parameter to a value
+  // already found is not another secret, whether or not it is still encoded.
+  const inParts = found.map(f => f.value)
+  const add = (rule: ScanRule, value: string) => {
+    const plain = decodePercent(value)
+    if (inParts.some(p => [value, plain].some(v => v === p || (v.startsWith(p) && /[&?#;]/.test(v[p.length]))))) return
+    if (!found.some(f => f.value === value)) found.push({ rule, value })
+  }
+  for (const rule of LINK_RULES) {
+    // Decoding can put a slash or a colon in the password of a web address,
+    // and the rule for those would then miss it.
+    if (rule.id === 'url_with_password') {
+      for (const { value } of findMatches(rule, address)) add(rule, decodePercent(value))
+    }
+    for (const { value } of findMatches(rule, decoded)) add(rule, value)
+  }
+  return found
 }
 
 /** Every secret in a card, one per value, in the order they appear. */
@@ -98,9 +143,7 @@ export function findSecrets(html: string): CardSecret[] {
     for (const { value, line } of findMatches(rule, text)) add(rule, value, line)
   }
   for (const { target, line } of linkTargets(html)) {
-    for (const rule of LINK_RULES) {
-      for (const { value } of findMatches(rule, target)) add(rule, value, line)
-    }
+    for (const { rule, value } of findInAddress(target)) add(rule, value, line)
   }
   return Array.from(byValue.values()).sort((a, b) => a.line - b.line)
 }
