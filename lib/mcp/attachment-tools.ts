@@ -88,6 +88,16 @@ async function logEvent(deps: ToolDeps, event: 'added' | 'deleted', blockId: str
   if (error) console.error('[mcp attachments] The event was not logged:', error.message)
 }
 
+// Decodes an upload by the same rules as get_attachment, so that nothing it
+// would show as text skips the secret check. A file with a text name that
+// still does not decode, such as one with a stray null byte, is read anyway.
+function textToScan(bytes: Uint8Array, name: string, mime: string): string | null {
+  const isText = textLikelihood(name, mime) === 'yes'
+  const decoded = decodeText(bytes, isText)
+  if (decoded) return decoded.text
+  return isText ? Buffer.from(bytes).toString('latin1').replace(/\0/g, '') : null
+}
+
 export function registerAttachmentTools(server: McpServer, deps: ToolDeps) {
   const bucket = () => deps.svc.storage.from(BUCKET)
 
@@ -177,7 +187,8 @@ export function registerAttachmentTools(server: McpServer, deps: ToolDeps) {
     }
 
     // The same check that cards get. It reads HTML, so the text is escaped first.
-    const readable = allow_secrets ? null : text ?? decodeText(bytes, false)?.text
+    const mimeType = mime_type ?? guessMimeType(file_name)
+    const readable = allow_secrets ? null : text ?? textToScan(bytes, file_name, mimeType)
     if (readable) {
       const escaped = readable.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
       const secrets = findNewSecrets(escaped, [])
@@ -199,7 +210,6 @@ export function registerAttachmentTools(server: McpServer, deps: ToolDeps) {
     }
 
     const path = storagePath(deps.userId, block_id, randomUUID(), file_name)
-    const mimeType = mime_type ?? guessMimeType(file_name)
     const { error: uploadError } = await bucket().upload(path, bytes, { contentType: mimeType, upsert: false })
     if (uploadError) {
       console.error('[mcp add_attachment] Upload failed:', uploadError.message)

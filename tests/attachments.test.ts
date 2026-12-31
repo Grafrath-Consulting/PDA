@@ -283,6 +283,24 @@ test('a file with a secret in it is refused until the user approves it', async (
   assert.ok((await call(ALICE, 'add_attachment', { ...args, allow_secrets: true })).attachment)
 })
 
+test('the secret check reads every encoding that get_attachment reads', async () => {
+  const text = 'caf\u00e9\npassword: Zx9!kLm2#pQ7'
+  const bodies = {
+    windows1252: Buffer.from(text, 'latin1'),
+    utf16: Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(text, 'utf16le')]),
+    strayNull: Buffer.from(`${text}\n\0`, 'latin1'),
+    cutUtf16: Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(text, 'utf16le'), Buffer.from([1])]),
+  }
+  for (const [name, body] of Object.entries(bodies)) {
+    const args = { block_id: ALICE_CARD, file_name: `${name}.mac`, content_base64: body.toString('base64') }
+    assert.match((await call(ALICE, 'add_attachment', args)).error ?? '', /line 2/, name)
+  }
+  // The caller's MIME type can make a file text too.
+  const typed = { block_id: ALICE_CARD, file_name: 'notes', mime_type: 'text/plain', content_base64: bodies.windows1252.toString('base64') }
+  assert.match((await call(ALICE, 'add_attachment', typed)).error ?? '', /line 2/)
+  assert.equal(storageRequests().length, 0)
+})
+
 test('when the row cannot be saved, the stored file is removed again', async () => {
   failInsertInto = 'attachments'
   const before = files.size
